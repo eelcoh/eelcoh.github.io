@@ -5,7 +5,9 @@
 let punkSchema;
 
 function renderSchema(flags) {
-    punkSchema ??= punkText.instantiate(new WebAssembly.Module(punkWasm));
+    // Compiled asynchronously: a browser main thread refuses a synchronous
+    // compile of a module this size.
+    punkSchema ??= punkText.load(punkWasm);
     const request = {
         theme: 'classic',
         themeJson: null,
@@ -15,7 +17,7 @@ function renderSchema(flags) {
         interactive: false,
         ...flags,
     };
-    return Promise.resolve().then(() => JSON.parse(punkSchema.run(JSON.stringify(request))));
+    return punkSchema.then(module => JSON.parse(module.run(JSON.stringify(request))));
 }
 
 module.exports = { renderSchema };

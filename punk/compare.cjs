@@ -16,7 +16,7 @@ const r = n => (seed = (seed * 1103515245 + 12345) & 0x7fffffff, (seed >> 8) % n
 const pick = a => a[r(a.length)];
 
 const names = ['a', 'b', 'api', 'Database', 'user1', 'eenHeelLangeDeelnemersnaam', 'x'];
-const captions = ['', ': load', ': a much longer caption that has to wrap over lines', ':é ünï 日本語 tekst',
+const captions = ['', ': load', ': a much longer caption that has to wrap over lines', ':é ünï 日本語 tekst', ': 🎉 feest 👍🏽 met emoji die moet afbreken over regels 🎉🎉🎉',
     ': <b> & "q"', ': aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa', ': 😀 emoji caption longer than nineteen', ':', ':   '];
 const options = ['', ' [async]', ' []', '[ async , async ]'];
 const broken = [' é', '日本', ' [foo]', ' [async', ' [async,]', ' [asyncx]', ' !', ' é: x', '-'];

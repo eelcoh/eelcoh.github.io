@@ -1,56 +1,23 @@
-module Chars exposing (chars, left, dropLeft, count, isNameChar, takeWhile)
+module Chars exposing (chars, left, count, isNameChar, takeWhile)
 
 
-{-| The code points of a text, each as a text of its own. -}
+{-| The characters (code points) of a text, each as a text of its own. -}
 chars : Str -> List Str
 chars text =
-    split (Str.toUtf8 text) []
+    String.toList text
 
 
-split : List U8 -> List Str -> List Str
-split bytes done =
-    case bytes of
-        [] ->
-            done
-
-        [first, ..] ->
-            size =
-                if first < 128 then
-                    1
-
-                else if first < 224 then
-                    2
-
-                else if first < 240 then
-                    3
-
-                else
-                    4
-
-            parts =
-                List.splitAt size bytes
-
-            split
-                parts.others
-                (List.append
-                    (Result.withDefault "" (Str.fromUtf8 parts.before))
-                    done
-                )
-
-
+{-| Counts code points, as punk's String.length does. Elm counts UTF-16
+units, which differs only beyond U+FFFF; this is only used on participant
+names and keywords, which are ASCII (see isNameChar). -}
 count : Str -> Int
 count text =
-    List.length (chars text)
+    String.length text
 
 
 left : Int -> Str -> Str
 left n text =
-    String.concat (List.take n (chars text))
-
-
-dropLeft : Int -> Str -> Str
-dropLeft n text =
-    String.concat (List.drop n (chars text))
+    String.left n text
 
 
 isNameChar : Str -> Bool

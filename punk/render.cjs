@@ -5,7 +5,9 @@
 let punkSequence;
 
 function renderSequence(flags) {
-    punkSequence ??= punkText.instantiate(new WebAssembly.Module(punkWasm));
+    // Compiled asynchronously: a browser main thread refuses a synchronous
+    // compile of a module this size.
+    punkSequence ??= punkText.load(punkWasm);
     const request = {
         format: 'svg',
         theme: 'classic',
@@ -15,7 +17,7 @@ function renderSequence(flags) {
         ...flags,
         stylesheet: diagramStyles,
     };
-    return Promise.resolve().then(() => JSON.parse(punkSequence.run(JSON.stringify(request))));
+    return punkSequence.then(module => JSON.parse(module.run(JSON.stringify(request))));
 }
 
 module.exports = { renderSequence };
