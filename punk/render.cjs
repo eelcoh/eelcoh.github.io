@@ -7,7 +7,11 @@ let punkSequence;
 function renderSequence(flags) {
     // Compiled asynchronously: a browser main thread refuses a synchronous
     // compile of a module this size.
-    punkSequence ??= punkText.load(punkWasm);
+    // A failed compile isn't kept: the next call tries again.
+    punkSequence ??= punkText.load(punkWasm).catch(error => {
+        punkSequence = undefined;
+        throw error;
+    });
     const request = {
         format: 'svg',
         theme: 'classic',

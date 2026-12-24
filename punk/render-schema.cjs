@@ -7,7 +7,11 @@ let punkSchema;
 function renderSchema(flags) {
     // Compiled asynchronously: a browser main thread refuses a synchronous
     // compile of a module this size.
-    punkSchema ??= punkText.load(punkWasm);
+    // A failed compile isn't kept: the next call tries again.
+    punkSchema ??= punkText.load(punkWasm).catch(error => {
+        punkSchema = undefined;
+        throw error;
+    });
     const request = {
         theme: 'classic',
         themeJson: null,

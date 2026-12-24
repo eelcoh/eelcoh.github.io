@@ -7,6 +7,9 @@ import Schema exposing (Definitions, Schema)
 import SchemaSvg as Svg
 import SchemaMarks
 
+-- `(fn it = it)` stands in for `identity`, which crashes Roc's compile-time
+-- evaluation when passed as a value (eelcoh/punk#434).
+
 
 
 -- import Swagger2 as Swagger exposing (Location(..), Parameter(..), Verb(..), decoder)
@@ -492,6 +495,8 @@ viewObject visited defs collapsedNodes config path coords name weight isRequired
     if isCollapsed config collapsedNodes path && not config.fixed then
         ( objectGraph, ( w, h ) )
 
+    -- Not `combinator == Nothing`: `==` here makes punk check hang
+    -- (eelcoh/punk#435).
     else if shouldRenderChildrenBelow path && not (isJust combinator) then
         trunkX =
             x + verticalTrunkOffset

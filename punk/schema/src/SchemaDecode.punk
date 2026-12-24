@@ -12,6 +12,9 @@ import Json.Value exposing (Value)
 import Pipeline exposing (custom, optional, required)
 import Schema exposing (Schema)
 
+-- `(fn it = it)` stands in for `identity`, which crashes Roc's compile-time
+-- evaluation when passed as a value (eelcoh/punk#434).
+
 
 
 -- PUBLIC API
@@ -251,6 +254,8 @@ infoBlock title version description tos contactName contactEmail contactUrl lice
 
 infoBlockDecoder : Decoder Schema
 infoBlockDecoder =
+    -- In `lazy` only so Roc's compile-time evaluation doesn't crash
+    -- (eelcoh/punk#434).
     lazy
         (fn _ =
             succeed ((fn x1 = (fn x2 = (fn x3 = (fn x4 = (fn x5 = (fn x6 = (fn x7 = (fn x8 = (fn x9 = infoBlock x1 x2 x3 x4 x5 x6 x7 x8 x9))))))))))
@@ -441,6 +446,8 @@ buildOperation verb summary description operationId deprecated tags parameters r
 
 parametersListDecoder : Decoder Schema
 parametersListDecoder =
+    -- In `lazy` only so Roc's compile-time evaluation doesn't crash
+    -- (eelcoh/punk#434).
     lazy
         (fn _ =
             list parameterEntryDecoder
@@ -483,6 +490,8 @@ parameterEntryDecoder =
 
 inlineParameterEntry : Decoder ( Str, Bool, Schema )
 inlineParameterEntry =
+    -- In `lazy` only so Roc's compile-time evaluation doesn't crash
+    -- (eelcoh/punk#434).
     lazy
         (fn _ =
             succeed (fn name = (fn requiredFlag = (fn schema = ( name, requiredFlag, schema ))))
