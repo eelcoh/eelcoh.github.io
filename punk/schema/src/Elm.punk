@@ -1,0 +1,400 @@
+module Elm exposing (abs, length16, left16, always, mapFirst, mapSecond, filterMap, dictToList, dictKeys, dictValues, dictFoldl, dictGet, dictUnion, setToList, setFoldl, fromFloat, jsonValue, jsObjectValue, errorToString)
+
+import Json.Decode as D
+import Json.Value exposing (Value(..))
+
+
+{-| What Elm's runtime does that punk's doesn't, where the output depends on
+it: Elm's Dict and Set iterate in key order, Elm writes floats as
+JavaScript does, Elm's JSON values are JavaScript objects, and Elm words
+decoder errors its own way. -}
+
+
+
+dictToList : Dict Str v -> List (Str, v)
+dictToList dict =
+    Dict.toList dict |> List.sortWith (fn (a, _) (b, _) = String.compare a b)
+
+
+dictKeys : Dict Str v -> List Str
+dictKeys dict =
+    List.map .0 (dictToList dict)
+
+
+dictValues : Dict Str v -> List v
+dictValues dict =
+    List.map .1 (dictToList dict)
+
+
+dictFoldl : (Str -> v -> s -> s) -> s -> Dict Str v -> s
+dictFoldl step start dict =
+    List.foldl (fn (k, v) acc = step k v acc) start (dictToList dict)
+
+
+dictGet : Str -> Dict Str v -> Maybe v
+dictGet key dict =
+    case Dict.get key dict of
+        Ok v ->
+            Just v
+
+        Err _ ->
+            Nothing
+
+
+{-| Elm's Dict.union: the first dict wins where both have a key. -}
+dictUnion : Dict Str v -> Dict Str v -> Dict Str v
+dictUnion left right =
+    Dict.fold (fn k v acc = Dict.insert k v acc) right left
+
+
+setToList : Set Str -> List Str
+setToList set =
+    Set.toList set |> List.sortWith String.compare
+
+
+setFoldl : (Str -> s -> s) -> s -> Set Str -> s
+setFoldl step start set =
+    List.foldl step start (setToList set)
+
+
+{-| Elm's String.length: UTF-16 code units, so a character beyond U+FFFF
+counts twice. -}
+length16 : Str -> Int
+length16 s =
+    List.foldl (fn c n = n + units c) 0 (String.toList s)
+
+
+units : Str -> Int
+units c =
+    if String.compare c "\u(10000)" /= LT then 2 else 1
+
+
+{-| Elm's String.left: the first n UTF-16 code units. Where that cuts a
+character beyond U+FFFF in half, Elm keeps half a surrogate pair, which
+becomes U+FFFD when the text is written out as UTF-8; so does this. -}
+left16 : Int -> Str -> Str
+left16 n s =
+    (_, taken) =
+        List.foldl
+            (fn c (room, acc) =
+                if room <= 0 then
+                    (room, acc)
+
+                else if units c <= room then
+                    (room - units c, acc ++ c)
+
+                else
+                    (0, acc ++ "\u(FFFD)")
+            )
+            (n, "")
+            (String.toList s)
+
+    taken
+
+
+abs : F64 -> F64
+abs x =
+    if x < 0 then 0 - x else x
+
+
+always : a -> b -> a
+always a _ =
+    a
+
+
+mapFirst : (a -> c) -> (a, b) -> (c, b)
+mapFirst f (a, b) =
+    (f a, b)
+
+
+mapSecond : (b -> c) -> (a, b) -> (a, c)
+mapSecond f (a, b) =
+    (a, f b)
+
+
+{-| Elm's List.filterMap, with a Maybe. -}
+filterMap : (a -> Maybe b) -> List a -> List b
+filterMap f items =
+    filterMapHelp f items []
+
+
+filterMapHelp : (a -> Maybe b) -> List a -> List b -> List b
+filterMapHelp f items acc =
+    case items of
+        [] ->
+            acc
+
+        [item, ..rest] ->
+            case f item of
+                Just b ->
+                    filterMapHelp f rest (acc ++ [b])
+
+                Nothing ->
+                    filterMapHelp f rest acc
+
+
+-- Numbers ---------------------------------------------------------------------
+
+{-| A float as JavaScript's String(x) writes it: `1e+21`, `0.000001`,
+`1.5`, `100`. F64.toStr already picks the shortest digits; this only moves
+the point and writes the exponent as JavaScript does. -}
+fromFloat : F64 -> Str
+fromFloat x =
+    if x /= x then
+        "NaN"
+
+    else if x > 1.7976931348623157e308 then
+        "Infinity"
+
+    else if x < -1.7976931348623157e308 then
+        "-Infinity"
+
+    else if x == 0 then
+        "0"
+
+    else
+        text =
+            F64.toStr x
+
+        negative =
+            String.startsWith "-" text
+
+        unsigned =
+            if negative then String.dropLeft 1 text else text
+
+        (mantissa, exponent) =
+            case String.split "e" unsigned of
+                [m, e] ->
+                    (m, Maybe.withDefault 0 (String.toInt e))
+
+                _ ->
+                    (unsigned, 0)
+
+        (whole, fraction) =
+            case String.split "." mantissa of
+                [w, f] ->
+                    (w, f)
+
+                _ ->
+                    (mantissa, "")
+
+        allDigits =
+            whole ++ fraction
+
+        leading =
+            String.length allDigits - String.length (trimLeadingZeros allDigits)
+
+        digits =
+            trimTrailingZeros (trimLeadingZeros allDigits)
+
+        -- The value is 0.digits × 10^n.
+        n =
+            String.length whole + exponent - leading
+
+        k =
+            String.length digits
+
+        body =
+            if k <= n && n <= 21 then
+                digits ++ String.repeat (n - k) "0"
+
+            else if 0 < n && n <= 21 then
+                String.left n digits ++ "." ++ String.dropLeft n digits
+
+            else if -6 < n && n <= 0 then
+                "0." ++ String.repeat (0 - n) "0" ++ digits
+
+            else
+                e =
+                    n - 1
+
+                sign =
+                    if e >= 0 then "+" else "-"
+
+                rest =
+                    if k > 1 then "." ++ String.dropLeft 1 digits else ""
+
+                String.left 1 digits ++ rest ++ "e" ++ sign ++ String.fromInt (if e < 0 then 0 - e else e)
+
+        if negative then "-" ++ body else body
+
+
+trimLeadingZeros : Str -> Str
+trimLeadingZeros s =
+    if String.startsWith "0" s then trimLeadingZeros (String.dropLeft 1 s) else s
+
+
+trimTrailingZeros : Str -> Str
+trimTrailingZeros s =
+    if String.endsWith "0" s then trimTrailingZeros (String.dropRight 1 s) else s
+
+
+-- JSON values -------------------------------------------------------------------
+
+{-| A parsed JSON value as JavaScript holds it after JSON.parse: numbers are
+doubles (written back as String(x) writes them), an object's keys that are
+array indices come first in numeric order, and a repeated key keeps its
+first place with its last value. -}
+jsonValue : Value -> Value
+jsonValue value =
+    case value of
+        JNumber text ->
+            case F64.fromStr text of
+                Ok x ->
+                    JNumber (fromFloat x)
+
+                Err _ ->
+                    value
+
+        JArray items ->
+            JArray (List.map jsonValue items)
+
+        JObject fields ->
+            JObject (jsObject (List.map (fn (k, v) = (k, jsonValue v)) fields))
+
+        _ ->
+            value
+
+
+{-| Elm's Encode.object: the fields as a JavaScript object, without
+looking into the values. -}
+jsObjectValue : List (Str, Value) -> Value
+jsObjectValue fields =
+    JObject (jsObject fields)
+
+
+jsObject : List (Str, Value) -> List (Str, Value)
+jsObject fields =
+    -- One entry per key: first place, last value.
+    unique =
+        List.foldl
+            (fn (k, v) acc =
+                if List.any (fn (key, _) = key == k) acc then
+                    List.map (fn (key, old) = if key == k then (key, v) else (key, old)) acc
+
+                else
+                    acc ++ [(k, v)]
+            )
+            []
+            fields
+
+    indices =
+        unique
+            |> List.filterMap
+                (fn (k, v) =
+                    case arrayIndex k of
+                        Just i ->
+                            Ok (i, (k, v))
+
+                        Nothing ->
+                            Err {}
+                )
+            |> List.sortWith (fn (a, _) (b, _) = compare a b)
+            |> List.map .1
+
+    names =
+        List.filter (fn (k, _) = arrayIndex k == Nothing) unique
+
+    indices ++ names
+
+
+-- A key JavaScript treats as an array index: a canonical whole number below 2^32 - 1.
+arrayIndex : Str -> Maybe Int
+arrayIndex key =
+    case String.toInt key of
+        Just i ->
+            if i >= 0 && i < 4294967295 && String.fromInt i == key then Just i else Nothing
+
+        Nothing ->
+            Nothing
+
+
+-- Errors ------------------------------------------------------------------------
+
+{-| Json.Decode.errorToString, word for word. A text that is no JSON at all
+can't match: Elm passes on the JavaScript engine's own message. -}
+errorToString : D.Error -> Str
+errorToString error =
+    errorHelp error []
+
+
+errorHelp : D.Error -> List Str -> Str
+errorHelp error context =
+    case error of
+        D.Field f err ->
+            isSimple =
+                case String.uncons f of
+                    Just (first, rest) ->
+                        isAlpha first && List.all isAlphaNum (String.toList rest)
+
+                    Nothing ->
+                        False
+
+            fieldName =
+                if isSimple then "." ++ f else "['" ++ f ++ "']"
+
+            errorHelp err ([fieldName] ++ context)
+
+        D.Index i err ->
+            errorHelp err (["[" ++ String.fromInt i ++ "]"] ++ context)
+
+        D.OneOf errors ->
+            case errors of
+                [] ->
+                    "Ran into a Json.Decode.oneOf with no possibilities"
+                        ++ (
+                            if List.isEmpty context then
+                                "!"
+
+                            else
+                                " at json" ++ String.join "" (List.reverse context)
+                        )
+
+                [err] ->
+                    errorHelp err context
+
+                _ ->
+                    starter =
+                        if List.isEmpty context then
+                            "Json.Decode.oneOf"
+
+                        else
+                            "The Json.Decode.oneOf at json" ++ String.join "" (List.reverse context)
+
+                    introduction =
+                        starter ++ " failed in the following " ++ String.fromInt (List.length errors) ++ " ways:"
+
+                    String.join "\n\n" ([introduction] ++ List.indexedMap errorOneOf errors)
+
+        D.Failure msg json ->
+            introduction =
+                if List.isEmpty context then
+                    "Problem with the given value:\n\n"
+
+                else
+                    "Problem with the value at json" ++ String.join "" (List.reverse context) ++ ":\n\n    "
+
+            introduction ++ indent (Json.Value.encode 4 json) ++ "\n\n" ++ msg
+
+        D.BadJson msg ->
+            "Problem with the given value:\n\nThis is not valid JSON! " ++ msg
+
+
+errorOneOf : Int -> D.Error -> Str
+errorOneOf i error =
+    "\n\n(" ++ String.fromInt (i + 1) ++ ") " ++ indent (errorToString error)
+
+
+indent : Str -> Str
+indent str =
+    String.join "\n    " (String.split "\n" str)
+
+
+isAlpha : Str -> Bool
+isAlpha c =
+    (String.compare c "a" /= LT && String.compare c "z" /= GT) || (String.compare c "A" /= LT && String.compare c "Z" /= GT)
+
+
+isAlphaNum : Str -> Bool
+isAlphaNum c =
+    isAlpha c || (String.compare c "0" /= LT && String.compare c "9" /= GT)

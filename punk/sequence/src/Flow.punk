@@ -1,0 +1,251 @@
+module Flow exposing (Sequence(..), Step(..), parse)
+
+import Chars
+
+
+type Sequence
+    = Sequence Str (List Step)
+
+
+-- Participant, async, caption, children.
+type Step
+    = Step Str Bool (Maybe Str) (List Step)
+
+
+type alias Line =
+    { number : Int, indent : Int, text : List Str }
+
+
+type alias Problem =
+    { col : Int, message : Str }
+
+
+parse : Str -> Result Sequence Str
+parse input =
+    lines =
+        String.lines
+            (input |> String.replace "\r\n" "\n" |> String.replace "\r" "\n")
+            |> List.indexedMap toLine
+            |> List.filter
+                (fn l =
+                    not
+                        (List.all
+                            (fn c = String.isEmpty (String.trim c))
+                            l.text
+                        )
+                )
+
+    case lines of
+        [] ->
+            Err "Line 1, column 1: Expected a sequence declaration."
+
+        [header, ..rest] ->
+            name =
+                try inLine header (declaration header.text)
+
+            parsed =
+                try parseChildren 0 rest
+
+            case parsed of
+                (steps, []) ->
+                    Ok (Sequence name steps)
+
+                (_, [extra, ..]) ->
+                    Err (lineError extra 1 "Expected a step indented with spaces.")
+
+
+-- Leading tabs go to four-column stops.
+toLine : Int -> Str -> Line
+toLine i raw =
+    (indent, text) =
+        measure 0 (Chars.chars raw)
+
+    { number = i + 1, indent = indent, text = text }
+
+
+measure : Int -> List Str -> (Int, List Str)
+measure column items =
+    case items of
+        [" ", ..rest] ->
+            measure (column + 1) rest
+
+        ["\t", ..rest] ->
+            measure (column + 4 - column % 4) rest
+
+        _ ->
+            (column, items)
+
+
+parseChildren : Int -> List Line -> Result (List Step, List Line) Str
+parseChildren parentIndent lines =
+    case lines of
+        [first, ..] if first.indent > parentIndent ->
+            parseSteps first.indent [] lines
+
+        _ ->
+            Ok ([], lines)
+
+
+parseSteps : Int -> List Step -> List Line -> Result (List Step, List Line) Str
+parseSteps indent done lines =
+    case lines of
+        [] ->
+            Ok (done, [])
+
+        [line, ..rest] ->
+            if line.indent < indent then
+                Ok (done, lines)
+
+            else if line.indent > indent then
+                Err (lineError line 1 "Expected the same indentation as the previous sibling step.")
+
+            else
+                head =
+                    try inLine line (stepHead line.text)
+
+                (children, remaining) =
+                    try parseChildren indent rest
+
+                parseSteps
+                    indent
+                    (List.append
+                        (Step head.name head.async head.caption children)
+                        done
+                    )
+                    remaining
+
+
+inLine : Line -> Result a Problem -> Result a Str
+inLine line parsed =
+    Result.mapError (fn p = lineError line p.col p.message) parsed
+
+
+lineError : Line -> Int -> Str -> Str
+lineError line column message =
+    "Line ${String.fromInt line.number}, column ${String.fromInt (line.indent + column)}: ${message}"
+
+
+-- One line. `rest` is what is left; a column is where that starts.
+declaration : List Str -> Result Str Problem
+declaration text =
+    rest =
+        try keyword "sequence" text text
+
+    case rest of
+        [" ", ..after] ->
+            (name, others) =
+                try participant text (skipSpaces after)
+
+            try atEnd text (skipSpaces others)
+
+            Ok name
+
+        _ ->
+            problem text rest "Expected ' '."
+
+
+stepHead : List Str -> Result { name : Str, async : Bool, caption : Maybe Str } Problem
+stepHead text =
+    (name, afterName) =
+        try participant text text
+
+    (async, afterOptions) =
+        try options text (skipSpaces afterName)
+
+    case skipSpaces afterOptions of
+        [":", ..caption] ->
+            Ok
+                { name = name
+                , async = async
+                , caption = Just (String.concat (skipSpaces caption))
+                }
+
+        others ->
+            try atEnd text others
+
+            Ok { name = name, async = async, caption = Nothing }
+
+
+participant : List Str -> List Str -> Result (Str, List Str) Problem
+participant text rest =
+    (name, others) =
+        Chars.takeWhile Chars.isNameChar rest
+
+    if List.isEmpty name then
+        problem text rest "Expected a participant name made of letters or digits."
+
+    else
+        Ok (String.concat name, others)
+
+
+options : List Str -> List Str -> Result (Bool, List Str) Problem
+options text rest =
+    case rest of
+        ["[", ..inside] ->
+            case skipSpaces inside of
+                ["]", ..after] ->
+                    Ok (False, after)
+
+                items ->
+                    optionItems text items
+
+        _ ->
+            Ok (False, rest)
+
+
+optionItems : List Str -> List Str -> Result (Bool, List Str) Problem
+optionItems text rest =
+    case skipSpaces (try keyword "async" text rest) of
+        ["]", ..after] ->
+            Ok (True, after)
+
+        [",", ..after] ->
+            optionItems text (skipSpaces after)
+
+        others ->
+            problem text others "Invalid syntax."
+
+
+keyword : Str -> List Str -> List Str -> Result (List Str) Problem
+keyword word text rest =
+    size =
+        Chars.count word
+
+    after =
+        List.drop size rest
+
+    continues =
+        case after of
+            [next, ..] ->
+                Chars.isNameChar next || next == "_"
+
+            [] ->
+                False
+
+    if String.concat (List.take size rest) == word && not continues then
+        Ok after
+
+    else
+        problem text rest "Expected '${word}'."
+
+
+skipSpaces : List Str -> List Str
+skipSpaces items =
+    (_, rest) =
+        Chars.takeWhile (fn c = c == " ") items
+
+    rest
+
+
+atEnd : List Str -> List Str -> Result {} Problem
+atEnd text rest =
+    if List.isEmpty rest then
+        Ok {}
+
+    else
+        problem text rest "Unexpected text before the end of the line."
+
+
+problem : List Str -> List Str -> Str -> Result a Problem
+problem text rest message =
+    Err { col = List.length text - List.length rest + 1, message = message }

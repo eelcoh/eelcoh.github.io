@@ -1,0 +1,47 @@
+module Chars exposing (chars, left, count, isNameChar, takeWhile)
+
+
+{-| The characters (code points) of a text, each as a text of its own. -}
+chars : Str -> List Str
+chars text =
+    String.toList text
+
+
+{-| Counts code points, as punk's String.length does. Elm counts UTF-16
+units, which differs only beyond U+FFFF; this is only used on participant
+names and keywords, which are ASCII (see isNameChar). -}
+count : Str -> Int
+count text =
+    String.length text
+
+
+left : Int -> Str -> Str
+left n text =
+    String.left n text
+
+
+isNameChar : Str -> Bool
+isNameChar char =
+    case Str.toUtf8 char of
+        [b] ->
+            (b >= 'a' && b <= 'z')
+                || (b >= 'A' && b <= 'Z')
+                || (b >= '0' && b <= '9')
+
+        _ ->
+            False
+
+
+takeWhile : (Str -> Bool) -> List Str -> (List Str, List Str)
+takeWhile keep items =
+    takeLoop keep items []
+
+
+takeLoop : (Str -> Bool) -> List Str -> List Str -> (List Str, List Str)
+takeLoop keep items done =
+    case items of
+        [first, ..rest] if keep first ->
+            takeLoop keep rest (List.append first done)
+
+        _ ->
+            (done, items)

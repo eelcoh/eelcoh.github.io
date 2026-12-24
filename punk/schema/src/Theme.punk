@@ -1,0 +1,232 @@
+module Theme exposing (Theme, preset, decode, styles)
+
+import Elm
+import Json.Decode as D
+import Json.Value
+
+
+type alias Theme =
+    { background : Str
+    , text : Str
+    , participant : Str
+    , participantText : Str
+    , activation : Str
+    , lifeline : Str
+    , activationBorder : Str
+    , font : Str
+    , radius : Int
+    , participantBorder : Str
+    }
+
+
+classic : Theme
+classic =
+    { background = "#ffffff"
+    , text = "#17382a"
+    , participant = "#21543e"
+    , participantText = "#ffffff"
+    , activation = "#c7ebd7"
+    , lifeline = "#899d92"
+    , activationBorder = "#39815d"
+    , font = "mono"
+    , radius = 3
+    , participantBorder = "#17382a"
+    }
+
+
+preset : Str -> Maybe Theme
+preset name =
+    case name of
+        "classic" ->
+            Just classic
+
+        "monochrome" ->
+            Just
+                { background = "#ffffff"
+                , text = "#202521"
+                , participant = "#323a34"
+                , participantText = "#ffffff"
+                , activation = "#e1e6e2"
+                , lifeline = "#929292"
+                , activationBorder = "#565656"
+                , font = "mono"
+                , radius = 9
+                , participantBorder = "#202521"
+                }
+
+        "inverse-monochrome" ->
+            Just
+                { background = "#202020"
+                , text = "#f4f4f4"
+                , participant = "#ededed"
+                , participantText = "#202020"
+                , activation = "#454545"
+                , lifeline = "#929292"
+                , activationBorder = "#bdbdbd"
+                , font = "mono"
+                , radius = 9
+                , participantBorder = "#bdbdbd"
+                }
+
+        "dark" ->
+            Just
+                { background = "#172321"
+                , text = "#e4f0ea"
+                , participant = "#315845"
+                , participantText = "#ffffff"
+                , activation = "#436c57"
+                , lifeline = "#80988c"
+                , activationBorder = "#9ccdaf"
+                , font = "mono"
+                , radius = 9
+                , participantBorder = "#80988c"
+                }
+
+        "high-contrast-black" ->
+            Just
+                { background = "#000000"
+                , text = "#fafffd"
+                , participant = "#000000"
+                , participantText = "#ffffff"
+                , activation = "#000000"
+                , lifeline = "#ffffff"
+                , activationBorder = "#ffffff"
+                , font = "mono"
+                , radius = 0
+                , participantBorder = "#faf9f9"
+                }
+
+        _ ->
+            Nothing
+
+
+styles : Theme -> List (Str, Str)
+styles theme =
+    font =
+        case theme.font of
+            "sans" ->
+                "var(--diagram-sans)"
+
+            "serif" ->
+                "Georgia, serif"
+
+            _ ->
+                "var(--code)"
+
+    [ ("--diagram-background", theme.background)
+    , ("--diagram-ink", theme.text)
+    , ("--diagram-header", theme.participant)
+    , ("--diagram-header-border", theme.participantBorder)
+    , ("--diagram-header-text", theme.participantText)
+    , ("--diagram-active", theme.activation)
+    , ("--diagram-line", theme.lifeline)
+    , ("--diagram-active-edge", theme.activationBorder)
+    , ("--diagram-font", font)
+    ]
+
+
+decode : Str -> Result Theme Str
+decode source =
+    case Json.Value.parse source of
+        Err message ->
+            Err (Elm.errorToString (D.BadJson message))
+
+        Ok raw ->
+            D.decodeValue decoder (Elm.jsonValue raw)
+                |> Result.mapError Elm.errorToString
+
+
+decoder : D.Decoder Theme
+decoder =
+    colors =
+        D.map5
+            (fn background text participant participantText activation =
+                { background, text, participant, participantText, activation }
+            )
+            (D.field "background" color)
+            (D.field "text" color)
+            (D.field "participant" color)
+            (D.field "participantText" color)
+            (D.field "activation" color)
+
+    others =
+        D.map5
+            (fn lifeline activationBorder font radius participantBorder =
+                { lifeline, activationBorder, font, radius, participantBorder }
+            )
+            (optionalColor "lifeline" classic.lifeline)
+            (optionalColor "activationBorder" classic.activationBorder)
+            (D.field
+                "font"
+                (validate
+                    "Unknown font"
+                    (fn f = List.member f ["mono", "sans", "serif"])
+                    D.string
+                )
+            )
+            (D.field "radius" (validate "Radius must be between 0 and 19" (fn r = r >= 0 && r <= 19) D.int))
+            (D.field "participant" color |> D.andThen (optionalColor "participantBorder"))
+
+    D.map2
+        (fn a b =
+            { background = a.background
+            , text = a.text
+            , participant = a.participant
+            , participantText = a.participantText
+            , activation = a.activation
+            , lifeline = b.lifeline
+            , activationBorder = b.activationBorder
+            , font = b.font
+            , radius = b.radius
+            , participantBorder = b.participantBorder
+            }
+        )
+        colors
+        others
+
+
+optionalColor : Str -> Str -> D.Decoder Str
+optionalColor key fallback =
+    D.maybe (D.field key D.value)
+        |> D.andThen
+            (fn found =
+                case found of
+                    Nothing ->
+                        D.succeed fallback
+
+                    Just _ ->
+                        D.field key color
+            )
+
+
+color : D.Decoder Str
+color =
+    validate "Expected a six-digit hex color" isColor D.string
+
+
+isColor : Str -> Bool
+isColor text =
+    case Str.toUtf8 text of
+        ['#', ..digits] ->
+            List.length digits == 6 && List.all isHex digits
+
+        _ ->
+            False
+
+
+isHex : U8 -> Bool
+isHex b =
+    (b >= '0' && b <= '9') || (b >= 'a' && b <= 'f') || (b >= 'A' && b <= 'F')
+
+
+validate : Str -> (a -> Bool) -> D.Decoder a -> D.Decoder a
+validate message isValid inner =
+    D.andThen
+        (fn v =
+            if isValid v then
+                D.succeed v
+
+            else
+                D.fail message
+        )
+        inner

@@ -5,3 +5,7 @@ repl-temp-*
 
 # CLI build output
 /dist/
+
+# punk build output
+/punk/*/build/
+/punk/*/.punk/

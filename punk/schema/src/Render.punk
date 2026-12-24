@@ -1,0 +1,1233 @@
+module Render exposing (view)
+
+import Elm
+import Json.Decode
+import Json.Value exposing (Value)
+import Schema exposing (Definitions, Schema)
+import SchemaSvg as Svg
+import SchemaMarks
+
+-- `(fn it = it)` stands in for `identity`, which crashes Roc's compile-time
+-- evaluation when passed as a value (eelcoh/punk#434).
+
+
+
+-- import Swagger2 as Swagger exposing (Location(..), Parameter(..), Verb(..), decoder)
+
+
+type alias Coordinates =
+    ( Float, Float )
+
+
+type alias Dimensions =
+    ( Float, Float )
+
+
+type alias NodeMeta =
+    { description : Maybe Str
+    , constraints : List ( Str, Str )
+    , enumValues : Maybe (List Str)
+    , baseType : Maybe Str
+    }
+
+
+type alias HoverState =
+    { path : Str
+    , clientX : Float
+    , clientY : Float
+    , meta : NodeMeta
+    }
+
+
+type alias ViewConfig =
+    { overview : Bool
+    , fixed : Bool
+    , square : Bool
+    }
+
+
+ySpace : Float
+ySpace =
+    8
+
+
+pillHeight : Float
+pillHeight =
+    22
+
+
+halfPill : Float
+halfPill =
+    11
+
+
+iconSize : Float
+iconSize =
+    14
+
+
+hSpace : Float
+hSpace =
+    34
+
+
+{-| Gap between the icon chamber and the name text inside a pill.
+Kept separate from `hSpace` so connector lengths are unaffected.
+-}
+iconTextGap : Float
+iconTextGap =
+    12
+
+
+{-| Font stack for all SVG text. Consolas is the primary choice because
+it ships with Microsoft Office on both Windows and macOS, so the exported
+SVG renders faithfully when embedded in PowerPoint.
+-}
+svgFontFamily : Str
+svgFontFamily =
+    "Consolas, 'Menlo', 'DM Mono', 'Courier New', ui-monospace, monospace"
+
+
+{-| Corner radius for connector elbows. Mirrors the pill corner radius
+(`rx="3"` on `iconRect`) so bends and pills feel like the same language.
+`hSpace` must leave at least `2 * connectorCornerR` of horizontal room
+for the two corners.
+-}
+connectorCornerR : Float
+connectorCornerR =
+    3
+
+
+{-| Horizontal distance from a parent pill's left edge to the vertical
+"trunk" that drops below it when children are stacked vertically.
+-}
+verticalTrunkOffset : Float
+verticalTrunkOffset =
+    halfPill
+
+
+{-| Horizontal distance from a parent pill's left edge to its children
+when children are stacked vertically below. Must be greater than
+`verticalTrunkOffset + connectorCornerR` so the elbow has room to bend.
+-}
+verticalChildIndent : Float
+verticalChildIndent =
+    hSpace
+
+
+fontSize : Float
+fontSize =
+    11
+
+
+textCharPx : Float
+textCharPx =
+    6.6
+
+
+view : Bool -> Bool -> Bool -> Set Str -> Definitions -> Maybe Str -> Schema -> Svg.Svg
+view overview fixed square collapsedNodes defs name schema =
+    config =
+        { overview = overview
+        , fixed = fixed
+        , square = square
+        }
+
+    ( schemaView, ( w, h ) ) =
+        viewSchema Set.empty defs collapsedNodes config "root" ( 0, 0 ) name "700" False schema
+
+    padding =
+        24
+
+    hasRequired =
+        Svg.hasClass "schema-required" schemaView
+
+    legend =
+        if hasRequired then [ SchemaMarks.requiredLegend h ] else []
+
+    height =
+        if hasRequired then h + 16 else h
+
+    svgW =
+        w + padding
+
+    svgH =
+        height + padding
+
+    vb =
+        viewBoxString w height padding
+    Svg.svg
+        [ (Svg.attr "width") (Elm.fromFloat svgW)
+        , (Svg.attr "height") (Elm.fromFloat svgH)
+        , (Svg.attr "viewBox") vb
+        , (Svg.attr "style") "display: block;"
+        ]
+        [ Svg.g [ Svg.attr "transform" "translate(12 12)" ] ([schemaView] ++ legend) ]
+
+
+isCollapsed : ViewConfig -> Set Str -> Str -> Bool
+isCollapsed config paths path =
+    if config.overview && path == "root" then
+        Set.contains path paths
+
+    else
+        config.overview /= Set.contains path paths
+
+
+clickableGroup : Str -> Bool -> ( Svg.Svg, Dimensions ) -> ( Svg.Svg, Dimensions )
+clickableGroup path collapsed ( svg, dims ) =
+    ( Svg.foldGroup path collapsed svg, dims )
+
+
+retainSpace : ViewConfig -> Bool -> ( Svg.Svg, Dimensions ) -> ( Svg.Svg, Dimensions )
+retainSpace config collapsed ( svg, dims ) =
+    if config.fixed && collapsed then
+        ( Svg.hidden svg, dims )
+
+    else
+        ( svg, dims )
+
+
+isBranchIcon : Icon -> Bool
+isBranchIcon icon =
+    case icon of
+        IRef _ ->
+            True
+
+        _ ->
+            List.member icon [ IObject, IList, IOneOf, IAnyOf, IAllOf ]
+
+
+propertySchema : Schema.ObjectProperty -> Schema
+propertySchema property =
+    case property of
+        Schema.Required _ schema ->
+            schema
+
+        Schema.Optional _ schema ->
+            schema
+
+
+siblingGap : (a -> Schema) -> a -> List a -> Float
+siblingGap schemaFor current rest =
+    case rest of
+        [next, ..] ->
+            if List.any (fn x = isBranchIcon (iconForSchema (schemaFor x))) [ current, next ] then
+                13
+
+            else
+                6
+
+        [] ->
+            ySpace
+
+
+viewProperties :
+    Set Str
+    -> Definitions
+    -> Set Str
+    -> ViewConfig
+    -> Str
+    -> Float
+    -> Float
+    -> Coordinates
+    -> List Schema.ObjectProperty
+    -> ( List (Svg.Svg), Coordinates )
+viewProperties visited defs collapsedNodes config path parentRightX parentY coords props =
+    viewProps coords_ elms =
+        ( x, y ) =
+            coords_
+
+        case elms of
+            [] ->
+                ( [], coords_, x )
+
+            [element, ..elements] ->
+                ( g_, ( w1, h1 ) ) =
+                    viewProperty visited defs collapsedNodes config path coords_ element
+
+                connector =
+                    connectorPath config.square
+                        ( parentRightX, parentY + halfPill )
+                        ( x, y + halfPill )
+
+                ( gs, ( w2, h2 ), w3 ) =
+                    viewProps ( x, h1 + siblingGap propertySchema element elements ) elements
+
+                maxW =
+                    List.foldl max w1 [ w1, w2, w3 ]
+                ( [connector, g_] ++ gs, ( x, h2 ), maxW )
+
+    ( g, ( _, h ), w ) =
+        viewProps coords props
+
+    ( g, ( w, h ) )
+
+
+{-| Vertical-below sibling layout: children are stacked directly underneath
+the parent pill, each reached by a short down-then-right elbow from a
+shared "trunk" hanging below the parent. Used inside the OpenAPI Paths
+and Webhooks sections so each URL and each verb list reads top-to-bottom.
+-}
+viewPropertiesBelow :
+    Set Str
+    -> Definitions
+    -> Set Str
+    -> ViewConfig
+    -> Str
+    -> Float
+    -> Float
+    -> Coordinates
+    -> List Schema.ObjectProperty
+    -> ( List (Svg.Svg), Coordinates )
+viewPropertiesBelow visited defs collapsedNodes config path trunkX parentBottomY coords props =
+    viewProps coords_ elms =
+        ( x, y ) =
+            coords_
+
+        case elms of
+            [] ->
+                ( [], coords_, x )
+
+            [element, ..elements] ->
+                ( g_, ( w1, h1 ) ) =
+                    viewProperty visited defs collapsedNodes config path coords_ element
+
+                connector =
+                    connectorDownThenRight config.square
+                        ( trunkX, parentBottomY )
+                        ( x, y + halfPill )
+
+                ( gs, ( w2, h2 ), w3 ) =
+                    viewProps ( x, h1 + siblingGap propertySchema element elements ) elements
+
+                maxW =
+                    List.foldl max w1 [ w1, w2, w3 ]
+                ( [connector, g_] ++ gs, ( x, h2 ), maxW )
+
+    ( g, ( _, h ), w ) =
+        viewProps coords props
+
+    ( g, ( w, h ) )
+
+
+viewItems :
+    Set Str
+    -> Definitions
+    -> Set Str
+    -> ViewConfig
+    -> Str
+    -> Float
+    -> Float
+    -> Coordinates
+    -> List Schema
+    -> ( List (Svg.Svg), Coordinates )
+viewItems visited defs collapsedNodes config path parentRightX parentY coords items =
+    viewItems_ idx coords_ elms =
+        ( x, y ) =
+            coords_
+
+        case elms of
+            [] ->
+                ( [], coords_, x )
+
+            [element, ..elements] ->
+                itemPath =
+                    path ++ "." ++ String.fromInt idx
+
+                ( g_, ( w1, h1 ) ) =
+                    viewArrayItem visited defs collapsedNodes config itemPath coords_ element
+
+                connector =
+                    connectorPath config.square
+                        ( parentRightX, parentY + halfPill )
+                        ( x, y + halfPill )
+
+                ( gs, ( w2, h2 ), w3 ) =
+                    viewItems_ (idx + 1) ( x, h1 + siblingGap (fn it = it) element elements ) elements
+
+                maxW =
+                    List.foldl max w1 [ w1, w2, w3 ]
+                ( [connector, g_] ++ gs, ( x, h2 ), maxW )
+
+    ( g, ( _, h ), w ) =
+        viewItems_ 0 coords items
+
+    ( g, ( w, h ) )
+
+
+hideChild : ViewConfig -> Set Str -> Str -> Svg.Svg -> Svg.Svg
+hideChild config paths path svg =
+    Tuple.first (retainSpace config (isCollapsed config paths path) ( svg, ( 0, 0 ) ))
+
+
+preserveChildren : ViewConfig -> Bool -> ( List (Svg.Svg), Dimensions ) -> ( Svg.Svg, Dimensions )
+preserveChildren config collapsed ( nodes, dims ) =
+    case nodes of
+        [head, ..tail] ->
+            toSvgCoordsTuple ( [head] ++ List.map (fn node = Tuple.first (retainSpace config collapsed ( node, dims ))) tail, dims )
+
+        [] ->
+            toSvgCoordsTuple ( nodes, dims )
+
+
+toSvgCoordsTuple : ( List (Svg.Svg), Coordinates ) -> ( Svg.Svg, Coordinates )
+toSvgCoordsTuple ( a, b ) =
+    ( Svg.g [] a, b )
+
+
+combinatorIcon : Schema.CombinatorKind -> Icon
+combinatorIcon kind =
+    case kind of
+        Schema.OneOfKind ->
+            IOneOf
+
+        Schema.AnyOfKind ->
+            IAnyOf
+
+        Schema.AllOfKind ->
+            IAllOf
+
+
+withCombinator : Set Str -> Definitions -> Set Str -> ViewConfig -> Str -> Float -> Maybe ( Schema.CombinatorKind, List Schema ) -> ( Svg.Svg, Dimensions ) -> ( Svg.Svg, Dimensions )
+withCombinator visited defs collapsedNodes config path parentY maybeCombinator ( baseGraph, ( bw, bh ) ) =
+    case maybeCombinator of
+        Nothing ->
+            ( baseGraph, ( bw, bh ) )
+
+        Just ( kind, subSchemas ) ->
+            combPath =
+                path ++ ".combinator"
+
+            ( combGraph, ( cw, ch ) ) =
+                viewMulti visited defs collapsedNodes config combPath ( bw + hSpace, parentY ) (combinatorIcon kind) Nothing "500" False subSchemas
+
+            combConnector =
+                connectorPath config.square ( bw, parentY + halfPill ) ( bw + hSpace, parentY + halfPill )
+
+            finalGraph =
+                Svg.g [] [ baseGraph, combConnector, combGraph ]
+            ( finalGraph, ( cw, max bh ch ) )
+
+
+type alias Name =
+    Str
+
+
+viewAnonymousSchema : Set Str -> Definitions -> Set Str -> ViewConfig -> Str -> Coordinates -> Schema -> ( Svg.Svg, Dimensions )
+viewAnonymousSchema visited defs collapsedNodes config path coords schema =
+    viewSchema visited defs collapsedNodes config path coords Nothing "700" False schema
+
+
+withHoverEvents : ViewConfig -> Str -> Schema -> Icon -> Coordinates -> ( Svg.Svg, Dimensions ) -> ( Svg.Svg, Dimensions )
+withHoverEvents _config _path schema icon _origin ( svg, ( w, h ) ) =
+    meta =
+        metaForSchema schema icon
+    if not (hasMetadata meta) then
+        ( svg, ( w, h ) )
+
+    else
+        ( Svg.g [] [ Svg.title (String.join "\n" ([Maybe.withDefault "" meta.description] ++ List.map (fn ( key, val ) = key ++ ": " ++ val) meta.constraints)), svg ], ( w, h ) )
+
+
+viewSchema : Set Str -> Definitions -> Set Str -> ViewConfig -> Str -> Coordinates -> Maybe Name -> Str -> Bool -> Schema -> ( Svg.Svg, Dimensions )
+viewSchema visited defs collapsedNodes config path coords name weight isRequired schema =
+    ( x, y ) =
+        coords
+
+    case schema of
+        Schema.SObject node ->
+            viewObject visited defs collapsedNodes config path coords name weight isRequired schema node
+
+        Schema.SArray node ->
+            viewArray visited defs collapsedNodes config path coords name weight isRequired schema node
+
+        Schema.SString node ->
+            viewLeaf visited defs collapsedNodes config path coords name weight isRequired schema node.combinator
+
+        Schema.SInteger node ->
+            viewLeaf visited defs collapsedNodes config path coords name weight isRequired schema node.combinator
+
+        Schema.SNumber node ->
+            viewLeaf visited defs collapsedNodes config path coords name weight isRequired schema node.combinator
+
+        Schema.SBoolean node ->
+            viewLeaf visited defs collapsedNodes config path coords name weight isRequired schema node.combinator
+
+        Schema.SNull node ->
+            iconRect (path == "root") INull name weight isRequired coords
+                |> withCombinator visited defs collapsedNodes config path y node.combinator
+
+        Schema.SRef node ->
+            viewRef visited defs collapsedNodes config path coords name weight isRequired node
+
+        Schema.SOneOf node ->
+            viewMulti visited defs collapsedNodes config path ( x, y ) IOneOf name weight isRequired node.subSchemas
+
+        Schema.SAnyOf node ->
+            viewMulti visited defs collapsedNodes config path ( x, y ) IAnyOf name weight isRequired node.subSchemas
+
+        Schema.SAllOf node ->
+            viewMulti visited defs collapsedNodes config path ( x, y ) IAllOf name weight isRequired node.subSchemas
+
+        Schema.SFallback value ->
+            viewFallback path coords name weight isRequired value
+
+
+viewObject : Set Str -> Definitions -> Set Str -> ViewConfig -> Str -> Coordinates -> Maybe Name -> Str -> Bool -> Schema -> Schema.ObjectSchema -> ( Svg.Svg, Dimensions )
+viewObject visited defs collapsedNodes config path coords name weight isRequired schema node1 =
+    ( x, y ) =
+        coords
+
+    properties =
+        node1.properties
+
+    combinator =
+        node1.combinator
+
+    icon =
+        iconForSchema schema
+
+    ( objectGraph, ( w, h ) ) =
+        iconRect (path == "root") icon name weight isRequired coords
+            |> withHoverEvents config path schema icon coords
+            |> clickableGroup path (isCollapsed config collapsedNodes path)
+    if isCollapsed config collapsedNodes path && not config.fixed then
+        ( objectGraph, ( w, h ) )
+
+    -- Not `combinator == Nothing`: `==` here makes punk check hang
+    -- (eelcoh/punk#435).
+    else if shouldRenderChildrenBelow path && not (isJust combinator) then
+        trunkX =
+            x + verticalTrunkOffset
+
+        childStart =
+            ( x + verticalChildIndent, h + ySpace )
+
+        ( propertiesGraphs, ( pw, ph ) ) =
+            viewPropertiesBelow visited defs collapsedNodes config path trunkX h childStart properties
+        ( [objectGraph] ++ (List.map (hideChild config collapsedNodes path) propertiesGraphs)
+        , ( max w pw, max h ph )
+        )
+            |> toSvgCoordsTuple
+
+    else
+        ( propertiesGraphs, ( pw, ph ) ) =
+            viewProperties visited defs collapsedNodes config path w y ( w + hSpace, y ) properties
+
+        ( allGraphs, finalDims ) =
+            case combinator of
+                Nothing ->
+                    ( [objectGraph] ++ (List.map (hideChild config collapsedNodes path) propertiesGraphs)
+                    , ( pw, max h ph )
+                    )
+
+                Just ( kind, subSchemas ) ->
+                    combStartY =
+                        if List.isEmpty properties then
+                            y
+
+                        else
+                            ph + ySpace
+
+                    combPath =
+                        path ++ ".combinator"
+
+                    ( combGraph, ( cw, ch ) ) =
+                        viewMulti visited defs collapsedNodes config combPath ( w + hSpace, combStartY ) (combinatorIcon kind) Nothing "500" False subSchemas
+
+                    combConnector =
+                        connectorPath config.square ( w, y + halfPill ) ( w + hSpace, combStartY + halfPill )
+                    ( [objectGraph] ++ propertiesGraphs ++ [ combConnector, combGraph ]
+                    , ( max pw cw, max (max h ph) ch )
+                    )
+        ( allGraphs, finalDims )
+            |> preserveChildren config (isCollapsed config collapsedNodes path)
+
+
+viewArray : Set Str -> Definitions -> Set Str -> ViewConfig -> Str -> Coordinates -> Maybe Name -> Str -> Bool -> Schema -> Schema.ArraySchema -> ( Svg.Svg, Dimensions )
+viewArray visited defs collapsedNodes config path coords name weight isRequired schema node2 =
+    ( _x, y ) =
+        coords
+
+    items =
+        node2.items
+
+    combinator =
+        node2.combinator
+
+    icon =
+        iconForSchema schema
+
+    ( arrayGraph, ( w, h ) ) =
+        iconRect (path == "root") icon name weight isRequired coords
+            |> withHoverEvents config path schema icon coords
+            |> clickableGroup path (isCollapsed config collapsedNodes path)
+    if isCollapsed config collapsedNodes path && not config.fixed then
+        ( arrayGraph, ( w, h ) )
+
+    else
+        ( itemsGraph, ( iw, ih ) ) =
+            case items of
+                Nothing ->
+                    roundRect "*" ( w + hSpace, y )
+
+                Just items_ ->
+                    viewSchema visited defs collapsedNodes config (path ++ ".items") ( w + hSpace, y ) Nothing "700" False items_
+
+        itemConnector =
+            connectorPath config.square ( w, y + halfPill ) ( w + hSpace, y + halfPill )
+
+        ( allGraphs, finalDims ) =
+            case combinator of
+                Nothing ->
+                    ( [ arrayGraph, itemConnector, itemsGraph ]
+                    , ( iw, max h ih )
+                    )
+
+                Just ( kind, subSchemas ) ->
+                    combStartY =
+                        ih + ySpace
+
+                    combPath =
+                        path ++ ".combinator"
+
+                    ( combGraph, ( cw, ch ) ) =
+                        viewMulti visited defs collapsedNodes config combPath ( w + hSpace, combStartY ) (combinatorIcon kind) Nothing "500" False subSchemas
+
+                    combConnector =
+                        connectorPath config.square ( w, y + halfPill ) ( w + hSpace, combStartY + halfPill )
+                    ( [ arrayGraph, itemConnector, itemsGraph, combConnector, combGraph ]
+                    , ( max iw cw, max (max h ih) ch )
+                    )
+        ( allGraphs, finalDims )
+            |> preserveChildren config (isCollapsed config collapsedNodes path)
+
+
+viewLeaf : Set Str -> Definitions -> Set Str -> ViewConfig -> Str -> Coordinates -> Maybe Name -> Str -> Bool -> Schema -> Maybe ( Schema.CombinatorKind, List Schema ) -> ( Svg.Svg, Dimensions )
+viewLeaf visited defs collapsedNodes config path coords name weight isRequired schema combinator =
+    ( _x, y ) =
+        coords
+
+    icon =
+        iconForSchema schema
+    iconRect (path == "root") icon name weight isRequired coords
+        |> withHoverEvents config path schema icon coords
+        |> withCombinator visited defs collapsedNodes config path y combinator
+
+
+viewRef : Set Str -> Definitions -> Set Str -> ViewConfig -> Str -> Coordinates -> Maybe Name -> Str -> Bool -> Schema.RefSchema -> ( Svg.Svg, Dimensions )
+viewRef visited defs collapsedNodes config path coords name weight isRequired node3 =
+    ( x, y ) =
+        coords
+
+    ref =
+        node3.ref
+
+    defName =
+        Maybe.withDefault (extractRefName ref) name
+
+    isCycle =
+        isCircularRef visited ref
+    if isCycle then
+        -- Cycle pill: not clickable (D-05)
+        iconRect (path == "root") (IRef "↺") (Just defName) weight isRequired ( x, y )
+
+    else if isCollapsed config collapsedNodes path && not config.fixed && Dict.contains ref defs then
+        -- Collapsed ref: show label pill with click handler to expand
+        iconRect (path == "root") (IRef "↗") (Just defName) weight isRequired ( x, y )
+            |> Elm.mapFirst (fn node = Svg.g [] [ Svg.title ref, node ])
+            |> clickableGroup path (isCollapsed config collapsedNodes path)
+
+    else
+        case Elm.dictGet ref defs of
+            Nothing ->
+                -- Definition not found: show label pill, not clickable
+                iconRect (path == "root") (IRef "↗") (Just defName) weight isRequired ( x, y )
+                    |> Elm.mapFirst (fn node = Svg.g [] [ Svg.title ref, node ])
+
+            Just defSchema ->
+                -- Expanded: render definition inline with cycle guard
+                ( expanded, dims ) =
+                    viewSchema (Set.insert ref visited) defs collapsedNodes config path ( x, y ) (Just defName) weight isRequired defSchema
+
+                collapsed =
+                    isCollapsed config collapsedNodes path
+
+                ( pill, _ ) =
+                    iconRect (path == "root") (IRef "↗") (Just defName) weight isRequired ( x, y )
+                if config.fixed && collapsed then
+                    ( Svg.g [] [ Svg.hidden expanded, Svg.foldGroup path True (Svg.g [] [ Svg.title ref, pill ]) ], dims )
+
+                else
+                    clickableGroup path False ( expanded, dims )
+
+
+viewFallback : Str -> Coordinates -> Maybe Name -> Str -> Bool -> Value -> ( Svg.Svg, Dimensions )
+viewFallback path coords name weight isRequired value =
+    description =
+        Json.Decode.decodeValue (Json.Decode.field "description" Json.Decode.string) value
+            |> Result.withDefault ""
+    SchemaMarks.card pillHeight
+        { name = name
+        , kind = Just "schema"
+        , weight = weight, required = isRequired
+        , branch = False, origin = path == "root", reference = False
+        }
+        coords
+        |> Elm.mapFirst (fn node = Svg.g [] [ Svg.title description, node ])
+
+
+viewMulti : Set Str -> Definitions -> Set Str -> ViewConfig -> Str -> Coordinates -> Icon -> Maybe Name -> Str -> Bool -> List Schema -> ( Svg.Svg, Dimensions )
+viewMulti visited defs collapsedNodes config path ( x, y ) icon name weight isRequired schemas =
+    ( choiceGraph, ( w, h ) ) =
+        iconRect (path == "root") icon name weight isRequired ( x, y )
+            |> clickableGroup path (isCollapsed config collapsedNodes path)
+    if isCollapsed config collapsedNodes path && not config.fixed then
+        ( choiceGraph, ( w, h ) )
+
+    else
+        ( subSchemaGraphs, newCoords ) =
+            viewItems visited defs collapsedNodes config path w y ( w + hSpace, y ) schemas
+
+        allOfGraph =
+            [choiceGraph] ++ subSchemaGraphs
+        ( allOfGraph, newCoords )
+            |> preserveChildren config (isCollapsed config collapsedNodes path)
+
+
+viewMaybeTitle : Coordinates -> Str -> Maybe Str -> ( Svg.Svg, Dimensions )
+viewMaybeTitle coords s mTitle =
+    mkTitle t =
+        t ++ " : " ++ s
+
+    title =
+        Maybe.map mkTitle mTitle
+            |> Maybe.withDefault s
+    roundRect title coords
+
+
+viewProperty : Set Str -> Definitions -> Set Str -> ViewConfig -> Str -> Coordinates -> Schema.ObjectProperty -> ( Svg.Svg, Dimensions )
+viewProperty visited defs collapsedNodes config path coords objectProperty =
+    ( name, property, isRequired ) =
+        case objectProperty of
+            Schema.Required name_ property_ ->
+                ( name_, property_, True )
+
+            Schema.Optional name_ property_ ->
+                ( name_, property_, False )
+
+    weight =
+        fontWeightForRequired isRequired
+
+    childPath =
+        path ++ ".properties." ++ name
+
+    ( schemaGraph, newCoords ) =
+        viewSchema visited defs collapsedNodes config childPath coords (Just name) weight isRequired property
+    ( Svg.g [] [ schemaGraph ], newCoords )
+
+
+viewArrayItem : Set Str -> Definitions -> Set Str -> ViewConfig -> Str -> Coordinates -> Schema -> ( Svg.Svg, Dimensions )
+viewArrayItem visited defs collapsedNodes config path coords schema =
+    ( schemaGraph, newCoords ) =
+        viewSchema visited defs collapsedNodes config path coords Nothing "700" False schema
+    ( Svg.g [] [ schemaGraph ], newCoords )
+
+
+roundRect : Str -> Coordinates -> ( Svg.Svg, Dimensions )
+roundRect label coords =
+    SchemaMarks.card pillHeight
+        { name = Just label, kind = Nothing, weight = "500", required = False
+        , branch = False, origin = False, reference = False
+        }
+        coords
+
+
+type Icon
+    = IList
+    | IObject
+    | IInt
+    | IStr
+    | IFloat
+    | IFile
+    | IBool
+    | INull
+    | IRef Str
+    | IEmail
+    | IDateTime
+    | IHostname
+    | IIpv4
+    | IIpv6
+    | IUri
+    | ICustom Str
+    | IEnum
+    | IOneOf
+    | IAnyOf
+    | IAllOf
+
+
+iconForSchema : Schema -> Icon
+iconForSchema schema =
+    case schema of
+        Schema.SString node7 ->
+            format =
+                node7.format
+
+            enum =
+                node7.enum
+
+            case enum of
+                Just _ ->
+                    IEnum
+
+                Nothing ->
+                    case format of
+                        Just Schema.Email ->
+                            IEmail
+
+                        Just Schema.DateTime ->
+                            IDateTime
+
+                        Just Schema.Hostname ->
+                            IHostname
+
+                        Just Schema.Ipv4 ->
+                            IIpv4
+
+                        Just Schema.Ipv6 ->
+                            IIpv6
+
+                        Just Schema.Uri ->
+                            IUri
+
+                        Just (Schema.Custom s) ->
+                            ICustom s
+
+                        Nothing ->
+                            IStr
+
+        Schema.SInteger node8 ->
+            enum =
+                node8.enum
+
+            case enum of
+                Just _ ->
+                    IEnum
+
+                Nothing ->
+                    IInt
+
+        Schema.SNumber node9 ->
+            enum =
+                node9.enum
+
+            case enum of
+                Just _ ->
+                    IEnum
+
+                Nothing ->
+                    IFloat
+
+        Schema.SBoolean node10 ->
+            enum =
+                node10.enum
+
+            case enum of
+                Just _ ->
+                    IEnum
+
+                Nothing ->
+                    IBool
+
+        Schema.SObject _ ->
+            IObject
+
+        Schema.SArray _ ->
+            IList
+
+        Schema.SNull _ ->
+            INull
+
+        Schema.SRef _ ->
+            IRef "*"
+
+        Schema.SOneOf _ ->
+            IOneOf
+
+        Schema.SAnyOf _ ->
+            IAnyOf
+
+        Schema.SAllOf _ ->
+            IAllOf
+
+        Schema.SFallback _ ->
+            INull
+
+
+iconRect : Bool -> Icon -> Maybe Str -> Str -> Bool -> Coordinates -> ( Svg.Svg, Dimensions )
+iconRect origin icon name weight required coords =
+    kind =
+        iconLabel icon
+    SchemaMarks.card pillHeight
+        { name = name
+        , kind = Just kind
+        , weight = weight
+        , required = required
+        , branch = isBranchIcon icon
+        , origin = origin
+        , reference =
+            case icon of
+                IRef _ ->
+                    True
+
+                _ ->
+                    False
+        }
+        coords
+
+
+iconLabel : Icon -> Str
+iconLabel icon =
+    case icon of
+        IList -> "array"
+        IObject -> "object"
+        IInt -> "integer"
+        IStr -> "string"
+        IFloat -> "number"
+        IFile -> "file"
+        IBool -> "boolean"
+        INull -> "null"
+        IRef marker -> if marker == "↺" then "cyclic ref" else "ref"
+        IEmail -> "email"
+        IDateTime -> "date-time"
+        IHostname -> "hostname"
+        IIpv4 -> "ipv4"
+        IIpv6 -> "ipv6"
+        IUri -> "uri"
+        ICustom format -> if Elm.length16 format > 18 then Elm.left16 17 format ++ "…" else format
+        IEnum -> "enum"
+        IOneOf -> "oneOf"
+        IAnyOf -> "anyOf"
+        IAllOf -> "allOf"
+
+
+connectorPathD : Bool -> Coordinates -> Coordinates -> Str
+connectorPathD square start end =
+    SchemaMarks.curve square start end
+
+
+connectorPath : Bool -> Coordinates -> Coordinates -> Svg.Svg
+connectorPath square start end =
+    SchemaMarks.connector square (connectorPathD square start end) end
+
+
+connectorDownThenRight : Bool -> Coordinates -> Coordinates -> Svg.Svg
+connectorDownThenRight square start end =
+    SchemaMarks.downThenRight square start end
+
+
+{-| True for the synthetic OpenAPI nodes that should stack children
+vertically below rather than to the right: the top-level component
+sections (`Paths`, `Schemas`, `Security Schemes`, …) and each of their
+direct children. Anything deeper resumes the normal right-extending
+layout.
+
+Kept as an explicit allowlist — generalising to "any `root.properties.X`"
+would incorrectly flip top-level properties of a plain (non-OpenAPI)
+JSON Schema to the vertical layout.
+-}
+oasVerticalSections : List Str
+oasVerticalSections =
+    [ "Paths"
+    , "Webhooks"
+    , "Schemas"
+    , "Parameters"
+    , "Request Bodies"
+    , "Responses"
+    , "Headers"
+    , "Security Schemes"
+    , "Examples"
+    , "Links"
+    , "Callbacks"
+    ]
+
+
+shouldRenderChildrenBelow : Str -> Bool
+shouldRenderChildrenBelow path =
+    isSection section =
+        path == "root.properties." ++ section
+    List.any isSection oasVerticalSections
+        || List.any (fn section = isPathItemPath section path) oasVerticalSections
+
+
+isPathItemPath : Str -> Str -> Bool
+isPathItemPath section path =
+    prefix =
+        "root.properties." ++ section ++ ".properties."
+    if String.startsWith prefix path then
+        suffix =
+            String.dropLeft (String.length prefix) path
+        not (String.isEmpty suffix) && not (String.contains ".properties." suffix)
+
+    else
+        False
+
+
+viewBoxString : Float -> Float -> Float -> Str
+viewBoxString w h padding =
+    "0 0 "
+        ++ Elm.fromFloat (w + padding)
+        ++ " "
+        ++ Elm.fromFloat (h + padding)
+
+
+extractRefName : Str -> Str
+extractRefName ref =
+    ref |> String.split "/" |> List.reverse |> List.head |> Maybe.withDefault ref
+
+
+isCircularRef : Set Str -> Str -> Bool
+isCircularRef visited ref =
+    Set.contains ref visited
+
+
+refLabel : Str -> Bool -> Str
+refLabel name isCycle =
+    if isCycle then
+        name ++ " ↺"
+
+    else
+        name
+
+
+fontWeightForRequired : Bool -> Str
+fontWeightForRequired isRequired =
+    if isRequired then
+        "700"
+
+    else
+        "400"
+
+
+toggleInSet : Str -> Set Str -> Set Str
+toggleInSet key set =
+    if Set.contains key set then
+        Set.remove key set
+
+    else
+        Set.insert key set
+
+
+-- Metadata extraction
+
+
+metaForSchema : Schema -> Icon -> NodeMeta
+metaForSchema schema icon =
+    case schema of
+        Schema.SString node12 ->
+            description =
+                node12.description
+
+            minLength =
+                node12.minLength
+
+            maxLength =
+                node12.maxLength
+
+            pattern =
+                node12.pattern
+
+            enum =
+                node12.enum
+
+            constraints =
+                Elm.filterMap (fn it = it)
+                    [ Maybe.map (fn v = ( "minLen", String.fromInt v )) minLength
+                    , Maybe.map (fn v = ( "maxLen", String.fromInt v )) maxLength
+                    , Maybe.map (fn v = ( "pattern", truncatePattern v )) pattern
+                    ]
+
+            enumStrs =
+                enum
+
+            baseType =
+                case icon of
+                    IEnum ->
+                        Just "string"
+
+                    _ ->
+                        Nothing
+            { description = description
+            , constraints = constraints
+            , enumValues = enumStrs
+            , baseType = baseType
+            }
+
+        Schema.SInteger node13 ->
+            description =
+                node13.description
+
+            minimum =
+                node13.minimum
+
+            maximum =
+                node13.maximum
+
+            enum =
+                node13.enum
+
+            constraints =
+                Elm.filterMap (fn it = it)
+                    [ Maybe.map (fn v = ( "min", String.fromInt v )) minimum
+                    , Maybe.map (fn v = ( "max", String.fromInt v )) maximum
+                    ]
+
+            enumStrs =
+                Maybe.map (List.map String.fromInt) enum
+            { description = description
+            , constraints = constraints
+            , enumValues = enumStrs
+            , baseType =
+                case icon of
+                    IEnum ->
+                        Just "integer"
+
+                    _ ->
+                        Nothing
+            }
+
+        Schema.SNumber node14 ->
+            description =
+                node14.description
+
+            minimum =
+                node14.minimum
+
+            maximum =
+                node14.maximum
+
+            enum =
+                node14.enum
+
+            constraints =
+                Elm.filterMap (fn it = it)
+                    [ Maybe.map (fn v = ( "min", Elm.fromFloat v )) minimum
+                    , Maybe.map (fn v = ( "max", Elm.fromFloat v )) maximum
+                    ]
+
+            enumStrs =
+                Maybe.map (List.map Elm.fromFloat) enum
+            { description = description
+            , constraints = constraints
+            , enumValues = enumStrs
+            , baseType =
+                case icon of
+                    IEnum ->
+                        Just "number"
+
+                    _ ->
+                        Nothing
+            }
+
+        Schema.SBoolean node15 ->
+            description =
+                node15.description
+
+            enum =
+                node15.enum
+
+            boolToStr b =
+                if b then
+                    "true"
+
+                else
+                    "false"
+
+            enumStrs =
+                Maybe.map (List.map boolToStr) enum
+            { description = description
+            , constraints = []
+            , enumValues = enumStrs
+            , baseType =
+                case icon of
+                    IEnum ->
+                        Just "boolean"
+
+                    _ ->
+                        Nothing
+            }
+
+        Schema.SObject node16 ->
+            description =
+                node16.description
+
+            { description = description, constraints = [], enumValues = Nothing, baseType = Nothing }
+
+        Schema.SArray node17 ->
+            description =
+                node17.description
+
+            { description = description, constraints = [], enumValues = Nothing, baseType = Nothing }
+
+        Schema.SNull node18 ->
+            description =
+                node18.description
+
+            { description = description, constraints = [], enumValues = Nothing, baseType = Nothing }
+
+        Schema.SRef node19 ->
+            description =
+                node19.description
+
+            { description = description, constraints = [], enumValues = Nothing, baseType = Nothing }
+
+        Schema.SOneOf node20 ->
+            description =
+                node20.description
+
+            { description = description, constraints = [], enumValues = Nothing, baseType = Nothing }
+
+        Schema.SAnyOf node21 ->
+            description =
+                node21.description
+
+            { description = description, constraints = [], enumValues = Nothing, baseType = Nothing }
+
+        Schema.SAllOf node22 ->
+            description =
+                node22.description
+
+            { description = description, constraints = [], enumValues = Nothing, baseType = Nothing }
+
+        Schema.SFallback _ ->
+            { description = Nothing, constraints = [], enumValues = Nothing, baseType = Nothing }
+
+
+truncatePattern : Str -> Str
+truncatePattern s =
+    if Elm.length16 s > 40 then
+        Elm.left16 40 s ++ "\u(2026)"
+
+    else
+        s
+
+
+hasMetadata : NodeMeta -> Bool
+hasMetadata meta =
+    meta.description /= Nothing
+        || not (List.isEmpty meta.constraints)
+        || meta.enumValues /= Nothing
+        || meta.baseType /= Nothing
+
+
+
+
+isJust : Maybe a -> Bool
+isJust m =
+    case m of
+        Just _ ->
+            True
+
+        Nothing ->
+            False
