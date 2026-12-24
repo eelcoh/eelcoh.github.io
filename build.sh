@@ -1,11 +1,20 @@
 #!/bin/sh
 # Rebuild with the Elm version in elm.json.
 # Pass the generator checkout as an argument or set SEQDIAGRAM_GENERATOR_DIR.
+# --punk-cli, --punk-cli-js and --punk-vscode build the sequence diagram
+# tools from the punk port in punk/sequence instead (needs punk, or PUNK set
+# to its path; no Elm and no generator checkout).
 set -eu
 
 site_dir=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)
 target=web
+engine=elm
 case "${1:-}" in
+    --punk-cli) target=cli; engine=punk; shift ;;
+    --punk-cli-js) target=cli-js; engine=punk; shift ;;
+    --punk-vscode) target=vscode; engine=punk; shift ;;
+    --renderer) target=renderer; shift ;;
+    --punk-renderer) target=renderer; engine=punk; shift ;;
     --cli) target=cli; shift ;;
     --cli-js) target=cli-js; shift ;;
     --vscode) target=vscode; shift ;;
@@ -56,6 +65,12 @@ case "$target" in
         target_node=${JSONSCHEMA_TARGET_NODE:-}
         ;;
     *)
+        if [ "$engine" = punk ]; then
+            # The renderer written in punk (punk/sequence), built as a
+            # WebAssembly text module; needs punk, not Elm.
+            (cd "$site_dir/punk/sequence" && rm -rf build && "${PUNK:-punk}" build)
+            adapter="$site_dir/punk/render.cjs"
+        else
         generator_dir=${1:-"${SEQDIAGRAM_GENERATOR_DIR:-"$site_dir/../plantuml-generator"}"}
         if [ ! -d "$generator_dir/src/SequenceDiagram" ]; then
             echo "Set SEQDIAGRAM_GENERATOR_DIR to the plantuml-generator checkout." >&2
@@ -63,6 +78,7 @@ case "$target" in
         fi
         cp -R "$generator_dir/src/SequenceDiagram" "$build_dir/src/"
         cp "$site_dir"/src/*.elm "$build_dir/src/"
+        fi
         ;;
 esac
 
@@ -78,15 +94,30 @@ if [ "$target" = web ]; then
     exit
 fi
 
-elm make "src/$worker.elm" --optimize --output=elm-cli.js
+if [ "$engine" = punk ]; then
+    bundle() {
+        punk_build="$site_dir/punk/sequence/build"
+        node "$site_dir/punk/bundle.cjs" "$punk_build/seqdiagram.wasm" "$punk_build/seqdiagram.cjs" "$stylesheet" "$@"
+    }
+else
+    elm make "src/$worker.elm" --optimize --output=elm-cli.js
+    bundle() {
+        node "$site_dir/cli/bundle.cjs" elm-cli.js "$stylesheet" "$@"
+    }
+fi
 mkdir -p "$site_dir/dist"
+if [ "$target" = renderer ]; then
+    # The renderer alone (renderSequence), for punk/compare.cjs.
+    bundle "$adapter" "$site_dir/dist/$product-$engine.cjs"
+    exit
+fi
 if [ "$target" = vscode ]; then
     cp -R "$extension" "$build_dir/extension"
     cp "$site_dir/LICENSE" extension/LICENSE
     if [ "$product" = jsonschema ]; then
         cp "$site_dir/vscode/extension.cjs" extension/shared-extension.cjs
     fi
-    node "$site_dir/cli/bundle.cjs" elm-cli.js "$stylesheet" "$adapter" extension/renderer.cjs
+    bundle "$adapter" extension/renderer.cjs
     cd extension
     version=$(node -p "require('./package.json').version")
     if command -v vsce >/dev/null 2>&1; then
@@ -97,7 +128,7 @@ if [ "$target" = vscode ]; then
     exit
 fi
 
-node "$site_dir/cli/bundle.cjs" elm-cli.js "$stylesheet" "$adapter" program.cjs "$entry"
+bundle "$adapter" program.cjs "$entry"
 if [ "$target" = cli-js ]; then
     cp program.cjs "$site_dir/dist/$product.cjs"
 else

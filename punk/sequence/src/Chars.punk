@@ -1,0 +1,80 @@
+module Chars exposing (chars, left, dropLeft, count, isNameChar, takeWhile)
+
+
+{-| The code points of a text, each as a text of its own. -}
+chars : Str -> List Str
+chars text =
+    split (Str.toUtf8 text) []
+
+
+split : List U8 -> List Str -> List Str
+split bytes done =
+    case bytes of
+        [] ->
+            done
+
+        [first, ..] ->
+            size =
+                if first < 128 then
+                    1
+
+                else if first < 224 then
+                    2
+
+                else if first < 240 then
+                    3
+
+                else
+                    4
+
+            parts =
+                List.splitAt size bytes
+
+            split
+                parts.others
+                (List.append
+                    (Result.withDefault "" (Str.fromUtf8 parts.before))
+                    done
+                )
+
+
+count : Str -> Int
+count text =
+    List.length (chars text)
+
+
+left : Int -> Str -> Str
+left n text =
+    String.concat (List.take n (chars text))
+
+
+dropLeft : Int -> Str -> Str
+dropLeft n text =
+    String.concat (List.drop n (chars text))
+
+
+isNameChar : Str -> Bool
+isNameChar char =
+    case Str.toUtf8 char of
+        [b] ->
+            (b >= 'a' && b <= 'z')
+                || (b >= 'A' && b <= 'Z')
+                || (b >= '0' && b <= '9')
+
+        _ ->
+            False
+
+
+takeWhile : (Str -> Bool) -> List Str -> (List Str, List Str)
+takeWhile keep items =
+    takeLoop keep items []
+
+
+takeLoop : (Str -> Bool) -> List Str -> List Str -> (List Str, List Str)
+takeLoop keep items done =
+    case items of
+        [first, ..rest] if keep first ->
+            takeLoop keep rest (List.append first done)
+
+        _ ->
+            (done, items)

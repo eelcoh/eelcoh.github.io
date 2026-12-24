@@ -1,0 +1,88 @@
+module Main exposing (run)
+
+import Json.Decode as D
+import Json.Encode as E
+import Diagram
+import Flow
+import PlantUml
+import Theme
+
+
+{-| The request the CLI and the VS Code extension send, as JSON; the same
+fields as the Elm worker's flags (src/Cli.elm). The answer is
+`{"ok": true, "text": svg}` or `{"ok": false, "text": message}`. -}
+type alias Request =
+    { source : Str
+    , format : Str
+    , theme : Str
+    , themeJson : Maybe Str
+    , stylesheet : Str
+    , showReturns : Bool
+    , plantUmlMonochrome : Bool
+    }
+
+
+run : Str -> Str
+run text =
+    case D.parse request text |> Result.andThen render of
+        Ok output ->
+            answer True output
+
+        Err message ->
+            answer False message
+
+
+answer : Bool -> Str -> Str
+answer ok text =
+    E.encode 0 (E.object [("ok", E.bool ok), ("text", E.string text)])
+
+
+request : D.Decoder Request
+request =
+    D.map7
+        (fn source format theme themeJson stylesheet showReturns plantUmlMonochrome =
+            { source
+            , format
+            , theme
+            , themeJson
+            , stylesheet
+            , showReturns
+            , plantUmlMonochrome
+            }
+        )
+        (D.field "source" D.string)
+        (D.field "format" D.string)
+        (D.field "theme" D.string)
+        (D.field "themeJson" (D.nullable D.string))
+        (D.field "stylesheet" D.string)
+        (D.field "showReturns" D.bool)
+        (D.field "plantUmlMonochrome" D.bool)
+
+
+render : Request -> Result Str Str
+render r =
+    sequence =
+        try Flow.parse r.source
+
+    case r.format of
+        "svg" ->
+            theme =
+                try resolveTheme r
+
+            Ok (Diagram.toSvg r.stylesheet r.showReturns theme sequence ++ "\n")
+
+        "plantuml" ->
+            Ok (PlantUml.render r.showReturns r.plantUmlMonochrome sequence)
+
+        _ ->
+            Err "Unknown output format: ${r.format}"
+
+
+resolveTheme : Request -> Result Theme.Theme Str
+resolveTheme r =
+    case r.themeJson of
+        Just source ->
+            Theme.decode source
+
+        Nothing ->
+            Result.fromMaybe "Unknown diagram theme: ${r.theme}" (Theme.preset r.theme)
