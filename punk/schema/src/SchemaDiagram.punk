@@ -1,0 +1,125 @@
+module SchemaDiagram exposing (Document, Folding, parse, svg)
+
+import Elm
+import Json.Decode as Decode
+import Json.Value exposing (Value)
+import Render
+import Schema
+import SchemaDecode
+import SchemaSource
+import SchemaSvg as Svg
+import Theme exposing (Theme)
+
+
+type alias Document =
+    { model : Schema.Model, initial : Set Str, title : Maybe Str }
+
+
+type alias Folding =
+    { overview : Bool, fixed : Bool, paths : Set Str }
+
+
+parse : Str -> Result Document Str
+parse source =
+    text =
+        if String.startsWith "\u(FEFF)" source then String.dropLeft 1 source else source
+
+    case Json.Value.parse text of
+        Err message ->
+            Err (Elm.errorToString (Decode.BadJson message))
+
+        Ok raw ->
+            value =
+                Elm.jsonValue raw
+
+            (prepared, anchors) =
+                SchemaSource.prepare value
+
+            definitions =
+                Elm.dictFoldl
+                    (fn key child acc =
+                        case Decode.decodeValue SchemaDecode.decoder child of
+                            Ok model ->
+                                Dict.insert key model.schema acc
+
+                            Err _ ->
+                                acc
+                    )
+                    Dict.empty
+                    anchors
+
+            Decode.decodeValue (Decode.oneOf [Decode.bool |> Decode.map (fn _ = {}), Decode.keyValuePairs Decode.value |> Decode.map (fn _ = {})] |> Decode.andThen (fn _ = documentDecoder)) prepared
+                |> Result.map (fn d = { d | model = { schema = d.model.schema, definitions = Elm.dictUnion d.model.definitions definitions } })
+                |> Result.mapError Elm.errorToString
+
+
+documentDecoder : Decode.Decoder Document
+documentDecoder =
+    Decode.map3
+        (fn model initial title = { model, initial, title })
+        SchemaDecode.decoder
+        SchemaDecode.initialCollapsedPaths
+        (
+            Decode.maybe (Decode.oneOf [Decode.field "title" Decode.string, Decode.at ["info", "title"] Decode.string])
+                |> Decode.map (fn t = t |> Maybe.map String.trim |> Maybe.andThen nonEmpty)
+        )
+
+
+nonEmpty : Str -> Maybe Str
+nonEmpty value =
+    if String.isEmpty value then Nothing else Just value
+
+
+svg : Bool -> Theme -> Folding -> Document -> Str
+svg interactive theme folding document =
+    Render.view folding.overview folding.fixed (theme.radius == 0) folding.paths document.model.definitions document.title document.model.schema
+        |> Svg.root
+            [ Svg.attr "class" "sequence-svg schema-svg"
+            , Svg.attr "role" "group"
+            , Svg.attr "aria-label" "JSON Schema diagram"
+            , Svg.attr "data-can-collapse" (if folding.overview && Set.isEmpty folding.paths then "false" else "true")
+            ]
+            [ Svg.rect [Svg.attr "width" "100%", Svg.attr "height" "100%", Svg.attr "fill" theme.background] []
+            , Svg.style (themeCss theme)
+            ]
+        |> Svg.root [Svg.attr "xmlns" "http://www.w3.org/2000/svg"] []
+        |> Svg.serialize interactive
+
+
+themeCss : Theme -> Str
+themeCss theme =
+    matchingFills =
+        String.toLower theme.participant == String.toLower theme.background
+
+    font =
+        case theme.font of
+            "sans" ->
+                "system-ui, sans-serif"
+
+            "serif" ->
+                "Georgia, serif"
+
+            _ ->
+                "Consolas, Menlo, monospace"
+
+    ".schema-svg { background: " ++ theme.background ++ "; font-family: " ++ font ++ ";"
+        ++ String.concat
+            (List.map (fn ( key, value ) = "--schema-" ++ key ++ ":" ++ value ++ ";")
+                [ ( "nodeBorder", theme.participantBorder )
+                , ( "outlineOpacity", if matchingFills && theme.radius == 0 then "0.95" else "0.55" )
+                , ( "background", theme.background )
+                , ( "nodeBorderSubtle", theme.activationBorder )
+                , ( "nodeText", theme.text )
+                , ( "iconText", theme.participantText )
+                , ( "iconChipBg", theme.participant )
+                , ( "branchTint", if matchingFills then theme.participantBorder else theme.participant )
+                , ( "branchOpacity", if matchingFills then "0.20" else "0.12" )
+                , ( "connector", theme.lifeline )
+                ]
+            )
+        ++ "} .schema-svg text { font-family: inherit; cursor: inherit; }"
+        ++ ".schema-svg rect[rx=\"3\"] { rx: " ++ String.fromInt theme.radius ++ "px; ry: " ++ String.fromInt theme.radius ++ "px; }"
+        ++ ".schema-fold[tabindex] { cursor: pointer; }"
+        ++ ".schema-fold[tabindex] .schema-card:hover { stroke-opacity: .85; stroke-width: 1.2px; }"
+        ++ ".schema-fold:focus { outline: none; }"
+        ++ ".schema-fold:focus-visible .schema-card { stroke-opacity: 1; stroke-width: 2px; }"

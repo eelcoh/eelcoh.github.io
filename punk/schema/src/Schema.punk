@@ -1,0 +1,232 @@
+module Schema exposing
+    ( ArraySchema
+    , BaseCombinatorSchema
+    , BooleanSchema
+    , CombinatorKind(..)
+    , Definitions
+    , IntegerSchema
+    , Model
+    , NullSchema
+    , NumberSchema
+    , ObjectProperty(..)
+    , ObjectSchema
+    , RefSchema
+    , Schema(..)
+    , StringFormat(..)
+    , StringSchema
+    , array
+    , baseCombinatorSchema
+    , boolean
+    , float
+    , integer
+    , null
+    , object
+    , reference
+    , string
+    )
+
+import Json.Value exposing (Value)
+import Elm
+
+
+{-| A JSON Schema, as jsonschema-viewer's Json.Schema. Elm's extensible
+record aliases (BaseSchema, WithEnumSchema) are written out per kind; the
+tags have an S in front, so they can't be read as the modules String or
+List. -}
+type alias Model =
+    { definitions : Definitions
+    , schema : Schema
+    }
+
+
+type Schema
+    = SObject ObjectSchema
+    | SArray ArraySchema
+    | SString StringSchema
+    | SInteger IntegerSchema
+    | SNumber NumberSchema
+    | SBoolean BooleanSchema
+    | SNull NullSchema
+    | SRef RefSchema
+    | SOneOf BaseCombinatorSchema
+    | SAnyOf BaseCombinatorSchema
+    | SAllOf BaseCombinatorSchema
+    | SFallback Value
+
+
+type alias Definitions =
+    Dict Str Schema
+
+
+type CombinatorKind
+    = OneOfKind
+    | AnyOfKind
+    | AllOfKind
+
+
+type alias ObjectSchema =
+    { title : Maybe Str
+    , description : Maybe Str
+    , examples : List Value
+    , combinator : Maybe (CombinatorKind, List Schema)
+    , properties : List ObjectProperty
+    , minProperties : Maybe Int
+    , maxProperties : Maybe Int
+    }
+
+
+object : Maybe Str -> Maybe Str -> Dict Str Schema -> List Str -> Maybe Int -> Maybe Int -> List Value -> Maybe (CombinatorKind, List Schema) -> Schema
+object title description properties required minProperties maxProperties examples combinator =
+    property =
+        fn (p, v) =
+            if List.member p required then
+                Required p v
+
+            else
+                Optional p v
+
+    SObject
+        { title
+        , description
+        , properties = List.map property (Elm.dictToList properties)
+        , minProperties
+        , maxProperties
+        , examples
+        , combinator
+        }
+
+
+type alias ArraySchema =
+    { title : Maybe Str
+    , description : Maybe Str
+    , examples : List Value
+    , combinator : Maybe (CombinatorKind, List Schema)
+    , items : Maybe Schema
+    , minItems : Maybe Int
+    , maxItems : Maybe Int
+    }
+
+
+array : Maybe Str -> Maybe Str -> Maybe Schema -> Maybe Int -> Maybe Int -> List Value -> Maybe (CombinatorKind, List Schema) -> Schema
+array title description items minItems maxItems examples combinator =
+    SArray { title, description, items, minItems, maxItems, examples, combinator }
+
+
+type alias IntegerSchema =
+    { title : Maybe Str
+    , description : Maybe Str
+    , examples : List Value
+    , combinator : Maybe (CombinatorKind, List Schema)
+    , enum : Maybe (List Int)
+    , minimum : Maybe Int
+    , maximum : Maybe Int
+    }
+
+
+integer : Maybe Str -> Maybe Str -> Maybe Int -> Maybe Int -> Maybe (List Int) -> List Value -> Maybe (CombinatorKind, List Schema) -> Schema
+integer title description minimum maximum enum examples combinator =
+    SInteger { title, description, minimum, maximum, enum, examples, combinator }
+
+
+type alias NumberSchema =
+    { title : Maybe Str
+    , description : Maybe Str
+    , examples : List Value
+    , combinator : Maybe (CombinatorKind, List Schema)
+    , enum : Maybe (List F64)
+    , minimum : Maybe F64
+    , maximum : Maybe F64
+    }
+
+
+float : Maybe Str -> Maybe Str -> Maybe F64 -> Maybe F64 -> Maybe (List F64) -> List Value -> Maybe (CombinatorKind, List Schema) -> Schema
+float title description minimum maximum enum examples combinator =
+    SNumber { title, description, minimum, maximum, enum, examples, combinator }
+
+
+type ObjectProperty
+    = Required Str Schema
+    | Optional Str Schema
+
+
+type alias StringSchema =
+    { title : Maybe Str
+    , description : Maybe Str
+    , examples : List Value
+    , combinator : Maybe (CombinatorKind, List Schema)
+    , enum : Maybe (List Str)
+    , minLength : Maybe Int
+    , maxLength : Maybe Int
+    , pattern : Maybe Str
+    , format : Maybe StringFormat
+    }
+
+
+string : Maybe Str -> Maybe Str -> Maybe Int -> Maybe Int -> Maybe Str -> Maybe StringFormat -> Maybe (List Str) -> List Value -> Maybe (CombinatorKind, List Schema) -> StringSchema
+string title description minLength maxLength pattern format enum examples combinator =
+    { title, description, examples, minLength, maxLength, pattern, format, enum, combinator }
+
+
+type alias BooleanSchema =
+    { title : Maybe Str
+    , description : Maybe Str
+    , examples : List Value
+    , combinator : Maybe (CombinatorKind, List Schema)
+    , enum : Maybe (List Bool)
+    }
+
+
+boolean : Maybe Str -> Maybe Str -> Maybe (List Bool) -> List Value -> Maybe (CombinatorKind, List Schema) -> Schema
+boolean title description enum examples combinator =
+    SBoolean { title, description, enum, examples, combinator }
+
+
+type alias NullSchema =
+    { title : Maybe Str
+    , description : Maybe Str
+    , examples : List Value
+    , combinator : Maybe (CombinatorKind, List Schema)
+    }
+
+
+null : Maybe Str -> Maybe Str -> List Value -> Maybe (CombinatorKind, List Schema) -> Schema
+null title description examples combinator =
+    SNull { title, description, examples, combinator }
+
+
+type alias RefSchema =
+    { title : Maybe Str
+    , description : Maybe Str
+    , examples : List Value
+    , combinator : Maybe (CombinatorKind, List Schema)
+    , ref : Str
+    }
+
+
+reference : Maybe Str -> Maybe Str -> Str -> List Value -> Maybe (CombinatorKind, List Schema) -> Schema
+reference title description ref examples combinator =
+    SRef { title, description, ref, examples, combinator }
+
+
+type alias BaseCombinatorSchema =
+    { title : Maybe Str
+    , description : Maybe Str
+    , examples : List Value
+    , combinator : Maybe (CombinatorKind, List Schema)
+    , subSchemas : List Schema
+    }
+
+
+baseCombinatorSchema : Maybe Str -> Maybe Str -> List Schema -> List Value -> BaseCombinatorSchema
+baseCombinatorSchema title description subSchemas examples =
+    { title, description, subSchemas, examples, combinator = Nothing }
+
+
+type StringFormat
+    = DateTime
+    | Email
+    | Hostname
+    | Ipv4
+    | Ipv6
+    | Uri
+    | Custom Str

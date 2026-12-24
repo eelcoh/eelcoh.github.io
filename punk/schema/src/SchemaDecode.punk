@@ -1,0 +1,1183 @@
+module SchemaDecode exposing (decoder, initialCollapsedPaths)
+
+{-| Decoder for a JSON Schema or OpenAPI document.
+
+@docs decoder, initialCollapsedPaths
+
+-}
+
+import Elm
+import Json.Decode exposing (Decoder, andThen, at, bool, fail, field, float, int, keyValuePairs, lazy, list, map, map2, map3, maybe, nullable, oneOf, string, succeed, value)
+import Json.Value exposing (Value)
+import Pipeline exposing (custom, optional, required)
+import Schema exposing (Schema)
+
+
+
+-- PUBLIC API
+
+
+{-| Decoder for a JSON Schema or OpenAPI document.
+
+For plain JSON Schema, the root schema is decoded directly.
+
+For OpenAPI 2.0/3.x documents (detected by a top-level `openapi` or `swagger`
+string field), a synthetic root object is built with one child per top-level
+section: Info, Servers, Tags, Paths, Webhooks, Schemas, Parameters, Request
+Bodies, Responses, Headers, Security Schemes, Examples, Links, Callbacks.
+Empty sections are omitted.
+
+-}
+decoder : Decoder Schema.Model
+decoder =
+    oneOf
+        [ openApiDecoder
+        , map2 (fn definitions schema = { definitions, schema }) definitionsDecoder schemaDecoder
+        ]
+
+
+{-| Paths (matching Render.Svg's path scheme) that should start collapsed for
+this input. For OpenAPI documents, every URL under Paths/Webhooks and every
+named entry under the component sections starts collapsed — otherwise a spec
+with hundreds of schemas or endpoints triggers a combinatorial ref-expansion
+that hangs the browser.
+-}
+initialCollapsedPaths : Decoder (Set Str)
+initialCollapsedPaths =
+    oneOf
+        [ isOpenApi |> andThen (fn _ = oasCollapsedPathsDecoder)
+        , succeed Set.empty
+        ]
+
+
+
+-- OPENAPI DETECTION
+
+
+isOpenApi : Decoder {}
+isOpenApi =
+    oneOf
+        [ field "openapi" string |> map (Elm.always {})
+        , field "swagger" string |> map (Elm.always {})
+        ]
+
+
+
+-- TOP-LEVEL OPENAPI DECODER
+
+
+openApiDecoder : Decoder Schema.Model
+openApiDecoder =
+    isOpenApi
+        |> andThen
+            (fn _ =
+                map3
+                    (fn jsonSchemaDefs oasDefs sections =
+                        { definitions = Elm.dictUnion jsonSchemaDefs oasDefs
+                        , schema = syntheticRoot sections
+                        }
+                    )
+                    definitionsDecoder
+                    oasAllDefinitionsDecoder
+                    oasRootSectionsDecoder
+            )
+
+
+syntheticRoot : List ( Str, Schema ) -> Schema
+syntheticRoot pairs =
+    syntheticObject
+        (Just "OpenAPI Document")
+        (Just "Top-level sections of this OpenAPI document.")
+        []
+        pairs
+
+
+
+-- $REF RESOLUTION DICT
+
+
+definitionsDecoder : Decoder Schema.Definitions
+definitionsDecoder =
+    readDefs key =
+        field key
+            (keyValuePairs schemaDecoder
+                |> map (fn pairs = Dict.fromList (List.map (Elm.mapFirst (fn k = "#/definitions/" ++ k)) pairs))
+            )
+            |> maybe
+            |> map (Maybe.withDefault Dict.empty)
+    map2 Elm.dictUnion (readDefs "definitions") (readDefs "$defs")
+
+
+{-| Build the lookup dict for all OpenAPI-named components so that `$ref`s from
+any location in the document (paths, operations, parameter lists, responses,
+etc.) can be resolved by the renderer.
+-}
+oasAllDefinitionsDecoder : Decoder Schema.Definitions
+oasAllDefinitionsDecoder =
+    map Dict.fromList <|
+        combineLists
+            [ prefixed "#/components/schemas/" (namedPairsAt [ "components", "schemas" ] schemaDecoder)
+            , prefixed "#/components/parameters/" (namedPairsAt [ "components", "parameters" ] parameterComponentDecoder)
+            , prefixed "#/components/requestBodies/" (namedPairsAt [ "components", "requestBodies" ] requestBodyDecoder)
+            , prefixed "#/components/responses/" (namedPairsAt [ "components", "responses" ] responseDecoder)
+            , prefixed "#/components/headers/" (namedPairsAt [ "components", "headers" ] headerDecoder)
+            , prefixed "#/components/securitySchemes/" (namedPairsAt [ "components", "securitySchemes" ] securitySchemeDecoder)
+            , prefixed "#/components/examples/" (namedPairsAt [ "components", "examples" ] exampleDecoder)
+            , prefixed "#/components/links/" (namedPairsAt [ "components", "links" ] linkDecoder)
+            , prefixed "#/components/callbacks/" (namedPairsAt [ "components", "callbacks" ] callbackDecoder)
+            , prefixed "#/parameters/" (namedPairsAt [ "parameters" ] parameterComponentDecoder)
+            , prefixed "#/responses/" (namedPairsAt [ "responses" ] responseDecoder)
+            , prefixed "#/securityDefinitions/" (namedPairsAt [ "securityDefinitions" ] securitySchemeDecoder)
+            ]
+
+
+prefixed : Str -> Decoder (List ( Str, Schema )) -> Decoder (List ( Str, Schema ))
+prefixed prefix decoder_ =
+    map (List.map (Elm.mapFirst (fn s = prefix ++ s))) decoder_
+
+
+
+-- ROOT SECTIONS
+
+
+oasRootSectionsDecoder : Decoder (List ( Str, Schema ))
+oasRootSectionsDecoder =
+    combineLists
+        [ infoSectionDecoder
+        , serversSectionDecoder
+        , tagsSectionDecoder
+        , pathsSectionDecoder
+        , webhooksSectionDecoder
+        , schemasSectionDecoder
+        , componentsSectionDecoder "parameters" [ [ "parameters" ] ] "Parameters" "Reusable parameter definitions." parameterComponentDecoder
+        , componentsSectionDecoder "requestBodies" [] "Request Bodies" "Reusable request body definitions." requestBodyDecoder
+        , componentsSectionDecoder "responses" [ [ "responses" ] ] "Responses" "Reusable response definitions." responseDecoder
+        , componentsSectionDecoder "headers" [] "Headers" "Reusable header definitions." headerDecoder
+        , componentsSectionDecoder "securitySchemes" [ [ "securityDefinitions" ] ] "Security Schemes" "Security schemes declared by this document." securitySchemeDecoder
+        , componentsSectionDecoder "examples" [] "Examples" "Reusable example definitions." exampleDecoder
+        , componentsSectionDecoder "links" [] "Links" "Reusable link definitions." linkDecoder
+        , componentsSectionDecoder "callbacks" [] "Callbacks" "Reusable callback definitions." callbackDecoder
+        ]
+
+
+infoSectionDecoder : Decoder (List ( Str, Schema ))
+infoSectionDecoder =
+    maybe (field "info" infoBlockDecoder)
+        |> map (maybeToSection "Info")
+
+
+serversSectionDecoder : Decoder (List ( Str, Schema ))
+serversSectionDecoder =
+    maybe (field "servers" serversBlockDecoder)
+        |> map (maybeToSection "Servers")
+
+
+tagsSectionDecoder : Decoder (List ( Str, Schema ))
+tagsSectionDecoder =
+    maybe (field "tags" tagsBlockDecoder)
+        |> map (maybeToSection "Tags")
+
+
+pathsSectionDecoder : Decoder (List ( Str, Schema ))
+pathsSectionDecoder =
+    namedPairsAt [ "paths" ] pathItemDecoder
+        |> map (pairsToSection "Paths" "API endpoints defined by this document.")
+
+
+webhooksSectionDecoder : Decoder (List ( Str, Schema ))
+webhooksSectionDecoder =
+    namedPairsAt [ "webhooks" ] pathItemDecoder
+        |> map (pairsToSection "Webhooks" "Outgoing webhook endpoints.")
+
+
+schemasSectionDecoder : Decoder (List ( Str, Schema ))
+schemasSectionDecoder =
+    map2 (fn a b = a ++ b)
+        (namedPairsAt [ "components", "schemas" ] schemaDecoder)
+        (namedPairsAt [ "definitions" ] schemaDecoder)
+        |> map (pairsToSection "Schemas" "Named schemas declared by this OpenAPI document.")
+
+
+componentsSectionDecoder : Str -> List (List Str) -> Str -> Str -> Decoder Schema -> Decoder (List ( Str, Schema ))
+componentsSectionDecoder subKey swaggerPaths sectionTitle sectionDesc entryDecoder =
+    primary =
+        namedPairsAt [ "components", subKey ] entryDecoder
+
+    fallbacks =
+        List.map (fn p = namedPairsAt p entryDecoder) swaggerPaths
+    combineLists ([primary] ++ fallbacks)
+        |> map (pairsToSection sectionTitle sectionDesc)
+
+
+pairsToSection : Str -> Str -> List ( Str, Schema ) -> List ( Str, Schema )
+pairsToSection title description pairs =
+    if List.isEmpty pairs then
+        []
+
+    else
+        [ ( title, syntheticObject (Just title) (Just description) [] pairs ) ]
+
+
+maybeToSection : Str -> Maybe Schema -> List ( Str, Schema )
+maybeToSection title m =
+    case m of
+        Just s ->
+            [ ( title, s ) ]
+
+        Nothing ->
+            []
+
+
+
+-- SMALL METADATA BLOCKS (INFO / SERVERS / TAGS)
+
+
+infoBlock : Maybe Str -> Maybe Str -> Maybe Str -> Maybe Str -> Maybe Str -> Maybe Str -> Maybe Str -> Maybe Str -> Maybe Str -> Schema
+infoBlock title version description tos contactName contactEmail contactUrl licenseName licenseUrl =
+    lines =
+        Elm.filterMap (fn it = it)
+            [ Maybe.map (fn v = "title: " ++ v) title
+            , Maybe.map (fn v = "version: " ++ v) version
+            , Maybe.map (fn v = "description: " ++ v) description
+            , Maybe.map (fn v = "terms of service: " ++ v) tos
+            , Maybe.map (fn v = "contact name: " ++ v) contactName
+            , Maybe.map (fn v = "contact email: " ++ v) contactEmail
+            , Maybe.map (fn v = "contact url: " ++ v) contactUrl
+            , Maybe.map (fn v = "license: " ++ v) licenseName
+            , Maybe.map (fn v = "license url: " ++ v) licenseUrl
+            ]
+    stringPill title (linesToDescription lines)
+
+
+infoBlockDecoder : Decoder Schema
+infoBlockDecoder =
+    lazy
+        (fn _ =
+            succeed ((fn x1 = (fn x2 = (fn x3 = (fn x4 = (fn x5 = (fn x6 = (fn x7 = (fn x8 = (fn x9 = infoBlock x1 x2 x3 x4 x5 x6 x7 x8 x9))))))))))
+                |> maybeOptional "title" string
+                |> maybeOptional "version" string
+                |> maybeOptional "description" string
+                |> maybeOptional "termsOfService" string
+                |> custom (maybe (at [ "contact", "name" ] string))
+                |> custom (maybe (at [ "contact", "email" ] string))
+                |> custom (maybe (at [ "contact", "url" ] string))
+                |> custom (maybe (at [ "license", "name" ] string))
+                |> custom (maybe (at [ "license", "url" ] string))
+        )
+
+
+serversBlockDecoder : Decoder Schema
+serversBlockDecoder =
+    list
+        (map2 Tuple.pair
+            (field "url" string)
+            (maybe (field "description" string))
+        )
+        |> map
+            (fn entries =
+                lines =
+                    List.map
+                        (fn ( url, mDesc ) =
+                            case mDesc of
+                                Just d ->
+                                    url ++ " — " ++ d
+
+                                Nothing ->
+                                    url
+                        )
+                        entries
+                stringPill (Just "Servers") (linesToDescription lines)
+            )
+
+
+tagsBlockDecoder : Decoder Schema
+tagsBlockDecoder =
+    list
+        (map2 Tuple.pair
+            (field "name" string)
+            (maybe (field "description" string))
+        )
+        |> map
+            (fn entries =
+                lines =
+                    List.map
+                        (fn ( name, mDesc ) =
+                            case mDesc of
+                                Just d ->
+                                    name ++ " — " ++ d
+
+                                Nothing ->
+                                    name
+                        )
+                        entries
+                stringPill (Just "Tags") (linesToDescription lines)
+            )
+
+
+linesToDescription : List Str -> Maybe Str
+linesToDescription lines =
+    if List.isEmpty lines then
+        Nothing
+
+    else
+        Just (String.join "\n" lines)
+
+
+
+-- PATH ITEMS / OPERATIONS
+
+
+pathItemDecoder : Decoder Schema
+pathItemDecoder =
+    lazy
+        (fn _ =
+            oneOf
+                [ refSchemaDecoder
+                , inlinePathItemDecoder
+                ]
+        )
+
+
+inlinePathItemDecoder : Decoder Schema
+inlinePathItemDecoder =
+    map3
+        (fn summary description verbPairs =
+            syntheticObject summary description [] verbPairs
+        )
+        (maybe (field "summary" string))
+        (maybe (field "description" string))
+        pathItemVerbsDecoder
+
+
+pathItemVerbsDecoder : Decoder (List ( Str, Schema ))
+pathItemVerbsDecoder =
+    verbs =
+        [ "get", "put", "post", "delete", "options", "head", "patch", "trace" ]
+
+    decodeVerb verb =
+        maybe (field verb (operationDecoder verb))
+            |> map (Maybe.map (fn op = ( verb, op )))
+    List.map decodeVerb verbs
+        |> decodersToList
+        |> map (Elm.filterMap (fn it = it))
+
+
+operationDecoder : Str -> Decoder Schema
+operationDecoder verb =
+    lazy
+        (fn _ =
+            succeed ((fn x1 = (fn x2 = (fn x3 = (fn x4 = (fn x5 = (fn x6 = (fn x7 = (fn x8 = buildOperation verb x1 x2 x3 x4 x5 x6 x7 x8)))))))))
+                |> maybeOptional "summary" string
+                |> maybeOptional "description" string
+                |> maybeOptional "operationId" string
+                |> optional "deprecated" bool False
+                |> optional "tags" (list string) []
+                |> custom (maybe (field "parameters" parametersListDecoder))
+                |> custom (maybe (field "requestBody" requestBodyDecoder))
+                |> custom (maybe (field "responses" responsesMapDecoder))
+        )
+
+
+buildOperation :
+    Str
+    -> Maybe Str
+    -> Maybe Str
+    -> Maybe Str
+    -> Bool
+    -> List Str
+    -> Maybe Schema
+    -> Maybe Schema
+    -> Maybe Schema
+    -> Schema
+buildOperation verb summary description operationId deprecated tags parameters requestBody responses =
+    verbUpper =
+        String.toUpper verb
+
+    baseTitle =
+        case summary of
+            Just s ->
+                verbUpper ++ " — " ++ s
+
+            Nothing ->
+                verbUpper
+
+    titleText =
+        if deprecated then
+            baseTitle ++ " [DEPRECATED]"
+
+        else
+            baseTitle
+
+    descLines =
+        Elm.filterMap (fn it = it)
+            [ description
+            , Maybe.map (fn o = "operationId: " ++ o) operationId
+            , if List.isEmpty tags then
+                Nothing
+
+              else
+                Just ("tags: " ++ String.join ", " tags)
+            ]
+
+    descText =
+        if List.isEmpty descLines then
+            Nothing
+
+        else
+            Just (String.join "\n\n" descLines)
+
+    props =
+        Elm.filterMap (fn it = it)
+            [ Maybe.map (fn p = ( "parameters", p )) parameters
+            , Maybe.map (fn b = ( "requestBody", b )) requestBody
+            , Maybe.map (fn r = ( "responses", r )) responses
+            ]
+    syntheticObject (Just titleText) descText [] props
+
+
+
+-- PARAMETERS
+
+
+parametersListDecoder : Decoder Schema
+parametersListDecoder =
+    lazy
+        (fn _ =
+            list parameterEntryDecoder
+                |> map
+                    (fn entries =
+                        requiredNames =
+                            Elm.filterMap
+                                (fn ( n, r, _ ) =
+                                    if r then
+                                        Just n
+
+                                    else
+                                        Nothing
+                                )
+                                entries
+
+                        pairs =
+                            List.map (fn ( n, _, s ) = ( n, s )) entries
+                        syntheticObject Nothing Nothing requiredNames pairs
+                    )
+        )
+
+
+parameterEntryDecoder : Decoder ( Str, Bool, Schema )
+parameterEntryDecoder =
+    lazy
+        (fn _ =
+            oneOf
+                [ field "$ref" string
+                    |> map
+                        (fn ref =
+                            normalized =
+                                normalizeRef ref
+                            ( refName normalized, False, Schema.reference Nothing Nothing normalized [] Nothing )
+                        )
+                , inlineParameterEntry
+                ]
+        )
+
+
+inlineParameterEntry : Decoder ( Str, Bool, Schema )
+inlineParameterEntry =
+    lazy
+        (fn _ =
+            succeed (fn name = (fn requiredFlag = (fn schema = ( name, requiredFlag, schema ))))
+                |> required "name" string
+                |> optional "required" bool False
+                |> custom inlineParameterSchema
+        )
+
+
+{-| Schema for an inline parameter entry. OAS 3.x nests the schema under
+`schema` and carries the parameter-level `description` separately (merged in
+here). Swagger 2.0 puts `type`/`format`/`description` directly on the
+parameter object — `schemaDecoder` reads the description itself, so no
+second merge is needed.
+-}
+inlineParameterSchema : Decoder Schema
+inlineParameterSchema =
+    oneOf
+        [ map2 attachDescription
+            (maybe (field "description" string))
+            (field "schema" schemaDecoder)
+        , schemaDecoder
+        , succeed anySchema
+        ]
+
+
+
+-- REQUEST BODIES / RESPONSES / CONTENT
+
+
+requestBodyDecoder : Decoder Schema
+requestBodyDecoder =
+    lazy (fn _ = refOrDescribed contentSchemaDecoder)
+
+
+responsesMapDecoder : Decoder Schema
+responsesMapDecoder =
+    keyValuePairs responseDecoder
+        |> map (fn pairs = syntheticObject Nothing Nothing [] pairs)
+
+
+responseDecoder : Decoder Schema
+responseDecoder =
+    lazy (fn _ = refOrDescribed contentSchemaDecoder)
+
+
+{-| `$ref` or an inline object whose top-level `description` is merged onto the
+inner content schema.
+-}
+refOrDescribed : Decoder Schema -> Decoder Schema
+refOrDescribed content =
+    oneOf
+        [ refSchemaDecoder
+        , map2 attachDescription
+            (maybe (field "description" string))
+            content
+        ]
+
+
+{-| Pick the schema out of an OpenAPI Media Type Object map. Prefers
+`application/json`; falls back to the first media type; `anySchema` if none.
+-}
+contentSchemaDecoder : Decoder Schema
+contentSchemaDecoder =
+    maybe (field "content" (keyValuePairs (maybe (field "schema" schemaDecoder))))
+        |> map
+            (fn maybePairs =
+                case maybePairs of
+                    Just pairs ->
+                        pickContentSchema pairs
+
+                    Nothing ->
+                        anySchema
+            )
+
+
+pickContentSchema : List ( Str, Maybe Schema ) -> Schema
+pickContentSchema pairs =
+    preferred =
+        Elm.filterMap
+            (fn ( ct, ms ) =
+                if ct == "application/json" then
+                    ms
+
+                else
+                    Nothing
+            )
+            pairs
+    case preferred of
+        [s, ..] ->
+            s
+
+        [] ->
+            case Elm.filterMap Tuple.second pairs of
+                [s, ..] ->
+                    s
+
+                [] ->
+                    anySchema
+
+
+
+-- COMPONENT ENTRY DECODERS (display-level)
+
+
+{-| Parameter and header objects share the same shape: `$ref`, OAS 3.x
+(nested `schema` with an outer `description` to merge), or Swagger 2.0
+(type/format/enum directly on the object — the object *is* the schema).
+-}
+parameterOrHeaderDecoder : Decoder Schema
+parameterOrHeaderDecoder =
+    lazy
+        (fn _ =
+            oneOf
+                [ refSchemaDecoder
+                , map2 attachDescription
+                    (maybe (field "description" string))
+                    (field "schema" schemaDecoder)
+                , schemaDecoder
+                , succeed anySchema
+                ]
+        )
+
+
+parameterComponentDecoder : Decoder Schema
+parameterComponentDecoder =
+    parameterOrHeaderDecoder
+
+
+headerDecoder : Decoder Schema
+headerDecoder =
+    parameterOrHeaderDecoder
+
+
+securitySchemeDecoder : Decoder Schema
+securitySchemeDecoder =
+    lazy
+        (fn _ =
+            oneOf
+                [ refSchemaDecoder
+                , map2
+                    (fn type_ desc =
+                        stringPill (Just (Maybe.withDefault "(security scheme)" type_)) desc
+                    )
+                    (maybe (field "type" string))
+                    (maybe (field "description" string))
+                ]
+        )
+
+
+exampleDecoder : Decoder Schema
+exampleDecoder =
+    lazy
+        (fn _ =
+            oneOf
+                [ refSchemaDecoder
+                , map2
+                    (fn summary desc =
+                        stringPill summary desc
+                    )
+                    (maybe (field "summary" string))
+                    (maybe (field "description" string))
+                ]
+        )
+
+
+linkDecoder : Decoder Schema
+linkDecoder =
+    lazy
+        (fn _ =
+            oneOf
+                [ refSchemaDecoder
+                , map3
+                    (fn opId opRef desc =
+                        title =
+                            case opId of
+                                Just v ->
+                                    Just v
+
+                                Nothing ->
+                                    opRef
+                        stringPill title desc
+                    )
+                    (maybe (field "operationId" string))
+                    (maybe (field "operationRef" string))
+                    (maybe (field "description" string))
+                ]
+        )
+
+
+callbackDecoder : Decoder Schema
+callbackDecoder =
+    lazy
+        (fn _ =
+            oneOf
+                [ refSchemaDecoder
+                , keyValuePairs pathItemDecoder
+                    |> map (fn pairs = syntheticObject Nothing Nothing [] pairs)
+                ]
+        )
+
+
+
+-- INITIAL COLLAPSE PATHS
+
+
+oasCollapsedPathsDecoder : Decoder (Set Str)
+oasCollapsedPathsDecoder =
+    map2 Set.union
+        (combineLists
+            [ collapseForSection "Schemas" schemasNamesDecoder
+            , collapseForSection "Parameters" (unionNames [ [ "components", "parameters" ], [ "parameters" ] ])
+            , collapseForSection "Request Bodies" (namesAt [ "components", "requestBodies" ])
+            , collapseForSection "Responses" (unionNames [ [ "components", "responses" ], [ "responses" ] ])
+            , collapseForSection "Headers" (namesAt [ "components", "headers" ])
+            , collapseForSection "Security Schemes" (unionNames [ [ "components", "securitySchemes" ], [ "securityDefinitions" ] ])
+            , collapseForSection "Examples" (namesAt [ "components", "examples" ])
+            , collapseForSection "Links" (namesAt [ "components", "links" ])
+            , collapseForSection "Callbacks" (namesAt [ "components", "callbacks" ])
+            ]
+            |> map Set.fromList
+        )
+        endpointsDeepCollapseDecoder
+
+
+collapseForSection : Str -> Decoder (List Str) -> Decoder (List Str)
+collapseForSection sectionName namesDecoder =
+    namesDecoder
+        |> map (List.map (fn n = "root.properties." ++ sectionName ++ ".properties." ++ n))
+
+
+{-| Deep-collapse every descendant inside the `Paths` and `Webhooks`
+sections so that expanding an endpoint reveals exactly one more level —
+the URL pill opens to show verbs (collapsed), the verb opens to show
+`parameters` / `requestBody` / `responses` (collapsed), and so on all
+the way down. Without this, opening a single verb explodes its whole
+parameter/response tree (including inlined `$ref` targets) in one click.
+-}
+endpointsDeepCollapseDecoder : Decoder (Set Str)
+endpointsDeepCollapseDecoder =
+    openApiDecoder
+        |> map (fn model = deepCollapseInEndpointSections model.schema)
+
+
+deepCollapseInEndpointSections : Schema -> Set Str
+deepCollapseInEndpointSections rootSchema =
+    case rootSchema of
+        Schema.SObject node1 ->
+            properties =
+                node1.properties
+
+            List.concatMap
+                (fn prop =
+                    ( name, child ) =
+                        propNameSchema prop
+                    if name == "Paths" || name == "Webhooks" then
+                        allExpandablePathsUnder ("root.properties." ++ name) child
+
+                    else
+                        []
+                )
+                properties
+                |> Set.fromList
+
+        _ ->
+            Set.empty
+
+
+propNameSchema : Schema.ObjectProperty -> ( Str, Schema )
+propNameSchema prop =
+    case prop of
+        Schema.Required n s ->
+            ( n, s )
+
+        Schema.Optional n s ->
+            ( n, s )
+
+
+{-| Walk a schema and return every collapsible descendant path. Assumes
+the Object/Array/combinator path scheme used by Render.Svg. Does not
+recurse through `$ref` targets — the ref pill itself is added and
+clicking it still expands the target inline.
+-}
+allExpandablePathsUnder : Str -> Schema -> List Str
+allExpandablePathsUnder basePath schema =
+    case schema of
+        Schema.SObject node2 ->
+            properties =
+                node2.properties
+
+            combinator =
+                node2.combinator
+
+            List.concatMap
+                (fn prop =
+                    ( name, child ) =
+                        propNameSchema prop
+
+                    childPath =
+                        basePath ++ ".properties." ++ name
+                    [childPath] ++ allExpandablePathsUnder childPath child
+                )
+                properties
+                ++ combinatorPaths basePath combinator
+
+        Schema.SArray node3 ->
+            items =
+                node3.items
+
+            combinator =
+                node3.combinator
+
+            (case items of
+                Just s ->
+                    itemPath =
+                        basePath ++ ".items"
+                    [itemPath] ++ allExpandablePathsUnder itemPath s
+
+                Nothing ->
+                    []
+            )
+                ++ combinatorPaths basePath combinator
+
+        Schema.SOneOf node4 ->
+            subSchemas =
+                node4.subSchemas
+
+            multiPaths basePath subSchemas
+
+        Schema.SAnyOf node5 ->
+            subSchemas =
+                node5.subSchemas
+
+            multiPaths basePath subSchemas
+
+        Schema.SAllOf node6 ->
+            subSchemas =
+                node6.subSchemas
+
+            multiPaths basePath subSchemas
+
+        _ ->
+            []
+
+
+multiPaths : Str -> List Schema -> List Str
+multiPaths basePath subs =
+    pathsAt i s =
+        itemPath =
+            basePath ++ "." ++ String.fromInt i
+        [itemPath] ++ allExpandablePathsUnder itemPath s
+    List.concatMap (fn it = it) (List.indexedMap pathsAt subs)
+
+
+combinatorPaths : Str -> Maybe ( Schema.CombinatorKind, List Schema ) -> List Str
+combinatorPaths basePath m =
+    case m of
+        Nothing ->
+            []
+
+        Just ( _, subs ) ->
+            combPath =
+                basePath ++ ".combinator"
+            [combPath] ++ multiPaths combPath subs
+
+
+schemasNamesDecoder : Decoder (List Str)
+schemasNamesDecoder =
+    unionNames [ [ "components", "schemas" ], [ "definitions" ] ]
+
+
+unionNames : List (List Str) -> Decoder (List Str)
+unionNames paths =
+    List.map namesAt paths
+        |> combineLists
+
+
+namesAt : List Str -> Decoder (List Str)
+namesAt path =
+    at path (keyValuePairs value)
+        |> maybe
+        |> map (fn m = List.map Tuple.first (Maybe.withDefault [] m))
+
+
+
+-- HELPERS
+
+
+namedPairsAt : List Str -> Decoder a -> Decoder (List ( Str, a ))
+namedPairsAt path inner =
+    at path (keyValuePairs inner)
+        |> maybe
+        |> map (Maybe.withDefault [])
+
+
+combineLists : List (Decoder (List a)) -> Decoder (List a)
+combineLists decoders =
+    List.foldr (fn d acc = map2 (fn a b = a ++ b) d acc) (succeed []) decoders
+
+
+decodersToList : List (Decoder a) -> Decoder (List a)
+decodersToList decoders =
+    List.foldr (fn d acc = map2 (fn x xs = [x] ++ xs) d acc) (succeed []) decoders
+
+
+syntheticObject : Maybe Str -> Maybe Str -> List Str -> List ( Str, Schema ) -> Schema
+syntheticObject title description requiredList props =
+    Schema.object title description (Dict.fromList props) requiredList Nothing Nothing [] Nothing
+
+
+stringPill : Maybe Str -> Maybe Str -> Schema
+stringPill title description =
+    Schema.SString
+        { title = title
+        , description = description
+        , examples = []
+        , minLength = Nothing
+        , maxLength = Nothing
+        , pattern = Nothing
+        , format = Nothing
+        , enum = Nothing
+        , combinator = Nothing
+        }
+
+
+anySchema : Schema
+anySchema =
+    stringPill Nothing Nothing
+
+
+refSchemaDecoder : Decoder Schema
+refSchemaDecoder =
+    field "$ref" string
+        |> map (fn ref = Schema.reference Nothing Nothing (normalizeRef ref) [] Nothing)
+
+
+refName : Str -> Str
+refName ref =
+    String.split "/" ref
+        |> List.reverse
+        |> List.head
+        |> Maybe.withDefault ref
+
+
+{-| Combine an OpenAPI-level description (on parameters, responses, request
+bodies, headers) with the underlying schema's own description, preserving both.
+-}
+attachDescription : Maybe Str -> Schema -> Schema
+attachDescription outer schema =
+    case outer of
+        Nothing ->
+            schema
+
+        Just _ ->
+            case schema of
+                Schema.SString r ->
+                    Schema.SString { r | description = mergeDescriptions outer r.description }
+
+                Schema.SInteger r ->
+                    Schema.SInteger { r | description = mergeDescriptions outer r.description }
+
+                Schema.SNumber r ->
+                    Schema.SNumber { r | description = mergeDescriptions outer r.description }
+
+                Schema.SBoolean r ->
+                    Schema.SBoolean { r | description = mergeDescriptions outer r.description }
+
+                Schema.SObject r ->
+                    Schema.SObject { r | description = mergeDescriptions outer r.description }
+
+                Schema.SArray r ->
+                    Schema.SArray { r | description = mergeDescriptions outer r.description }
+
+                Schema.SNull r ->
+                    Schema.SNull { r | description = mergeDescriptions outer r.description }
+
+                Schema.SRef r ->
+                    Schema.SRef { r | description = mergeDescriptions outer r.description }
+
+                Schema.SOneOf r ->
+                    Schema.SOneOf { r | description = mergeDescriptions outer r.description }
+
+                Schema.SAnyOf r ->
+                    Schema.SAnyOf { r | description = mergeDescriptions outer r.description }
+
+                Schema.SAllOf r ->
+                    Schema.SAllOf { r | description = mergeDescriptions outer r.description }
+
+                Schema.SFallback _ ->
+                    schema
+
+
+mergeDescriptions : Maybe Str -> Maybe Str -> Maybe Str
+mergeDescriptions outer inner =
+    case ( outer, inner ) of
+        ( Nothing, Nothing ) ->
+            Nothing
+
+        ( Just o, Nothing ) ->
+            Just o
+
+        ( Nothing, Just i ) ->
+            Just i
+
+        ( Just o, Just i ) ->
+            Just (o ++ "\n\n" ++ i)
+
+
+normalizeRef : Str -> Str
+normalizeRef ref =
+    if String.startsWith "#/$defs/" ref then
+        "#/definitions/" ++ String.dropLeft 8 ref
+
+    else
+        ref
+
+
+combinatorDecoder : Decoder (Maybe ( Schema.CombinatorKind, List Schema ))
+combinatorDecoder =
+    oneOf
+        [ field "oneOf" (list schemaDecoder) |> map (fn s = Just ( Schema.OneOfKind, s ))
+        , field "anyOf" (list schemaDecoder) |> map (fn s = Just ( Schema.AnyOfKind, s ))
+        , field "allOf" (list schemaDecoder) |> map (fn s = Just ( Schema.AllOfKind, s ))
+        , succeed Nothing
+        ]
+
+
+schemaDecoder : Decoder Schema
+schemaDecoder =
+    lazy
+        (fn _ =
+            oneOf
+                [ succeed ((fn x1 = (fn x2 = (fn x3 = (fn x4 = (fn x5 = (fn x6 = (fn x7 = (fn x8 = Schema.object x1 x2 x3 x4 x5 x6 x7 x8)))))))))
+                    |> maybeOptional "title" string
+                    |> maybeOptional "description" string
+                    |> optional "properties" (dict schemaDecoder) Dict.empty
+                    |> optional "required" (list string) []
+                    |> maybeOptional "minProperties" int
+                    |> maybeOptional "maxProperties" int
+                    |> optional "examples" (list value) []
+                    |> custom combinatorDecoder
+                    |> withType "object"
+                , succeed ((fn x1 = (fn x2 = (fn x3 = (fn x4 = (fn x5 = (fn x6 = (fn x7 = Schema.array x1 x2 x3 x4 x5 x6 x7))))))))
+                    |> maybeOptional "title" string
+                    |> maybeOptional "description" string
+                    |> maybeOptional "items" schemaDecoder
+                    |> maybeOptional "minItems" int
+                    |> maybeOptional "maxItems" int
+                    |> optional "examples" (list value) []
+                    |> custom combinatorDecoder
+                    |> withType "array"
+                , succeed ((fn x1 = (fn x2 = (fn x3 = (fn x4 = (fn x5 = (fn x6 = (fn x7 = (fn x8 = (fn x9 = Schema.string x1 x2 x3 x4 x5 x6 x7 x8 x9))))))))))
+                    |> maybeOptional "title" string
+                    |> maybeOptional "description" string
+                    |> maybeOptional "minLength" int
+                    |> maybeOptional "maxLength" int
+                    |> maybeOptional "pattern" string
+                    |> maybeOptional "format" (string |> map stringFormat)
+                    |> maybeOptional "enum" (list string)
+                    |> optional "examples" (list value) []
+                    |> custom combinatorDecoder
+                    |> withType "string"
+                    |> map Schema.SString
+                , succeed ((fn x1 = (fn x2 = (fn x3 = (fn x4 = (fn x5 = (fn x6 = (fn x7 = Schema.integer x1 x2 x3 x4 x5 x6 x7))))))))
+                    |> maybeOptional "title" string
+                    |> maybeOptional "description" string
+                    |> maybeOptional "minimum" int
+                    |> maybeOptional "maximum" int
+                    |> maybeOptional "enum" (list int)
+                    |> optional "examples" (list value) []
+                    |> custom combinatorDecoder
+                    |> withType "integer"
+                , succeed ((fn x1 = (fn x2 = (fn x3 = (fn x4 = (fn x5 = (fn x6 = (fn x7 = Schema.float x1 x2 x3 x4 x5 x6 x7))))))))
+                    |> maybeOptional "title" string
+                    |> maybeOptional "description" string
+                    |> maybeOptional "minimum" float
+                    |> maybeOptional "maximum" float
+                    |> maybeOptional "enum" (list float)
+                    |> optional "examples" (list value) []
+                    |> custom combinatorDecoder
+                    |> withType "number"
+                , succeed ((fn x1 = (fn x2 = (fn x3 = (fn x4 = (fn x5 = Schema.boolean x1 x2 x3 x4 x5))))))
+                    |> maybeOptional "title" string
+                    |> maybeOptional "description" string
+                    |> maybeOptional "enum" (list bool)
+                    |> optional "examples" (list value) []
+                    |> custom combinatorDecoder
+                    |> withType "boolean"
+                , succeed ((fn x1 = (fn x2 = (fn x3 = (fn x4 = Schema.null x1 x2 x3 x4)))))
+                    |> maybeOptional "title" string
+                    |> maybeOptional "description" string
+                    |> optional "examples" (list value) []
+                    |> custom combinatorDecoder
+                    |> withType "null"
+                , succeed ((fn x1 = (fn x2 = (fn x3 = (fn x4 = (fn x5 = (fn x6 = (fn x7 = (fn x8 = Schema.object x1 x2 x3 x4 x5 x6 x7 x8)))))))))
+                    |> maybeOptional "title" string
+                    |> maybeOptional "description" string
+                    |> optional "properties" (dict schemaDecoder) Dict.empty
+                    |> optional "required" (list string) []
+                    |> maybeOptional "minProperties" int
+                    |> maybeOptional "maxProperties" int
+                    |> optional "examples" (list value) []
+                    |> custom combinatorDecoder
+                    |> withField "properties"
+                , succeed ((fn x1 = (fn x2 = (fn x3 = (fn x4 = (fn x5 = Schema.reference x1 x2 x3 x4 x5))))))
+                    |> maybeOptional "title" string
+                    |> maybeOptional "description" string
+                    |> required "$ref" (string |> map normalizeRef)
+                    |> optional "examples" (list value) []
+                    |> custom combinatorDecoder
+                , succeed ((fn x1 = (fn x2 = (fn x3 = (fn x4 = Schema.baseCombinatorSchema x1 x2 x3 x4)))))
+                    |> maybeOptional "title" string
+                    |> maybeOptional "description" string
+                    |> required "oneOf" (list schemaDecoder)
+                    |> optional "examples" (list value) []
+                    |> map Schema.SOneOf
+                , succeed ((fn x1 = (fn x2 = (fn x3 = (fn x4 = Schema.baseCombinatorSchema x1 x2 x3 x4)))))
+                    |> maybeOptional "title" string
+                    |> maybeOptional "description" string
+                    |> required "anyOf" (list schemaDecoder)
+                    |> optional "examples" (list value) []
+                    |> map Schema.SAnyOf
+                , succeed ((fn x1 = (fn x2 = (fn x3 = (fn x4 = Schema.baseCombinatorSchema x1 x2 x3 x4)))))
+                    |> maybeOptional "title" string
+                    |> maybeOptional "description" string
+                    |> required "allOf" (list schemaDecoder)
+                    |> optional "examples" (list value) []
+                    |> map Schema.SAllOf
+                , map Schema.SFallback value
+                ]
+        )
+
+
+{-| Ensure a decoder has a specific "type" value.
+-}
+withType : Str -> Decoder a -> Decoder a
+withType typeString decoder_ =
+    field "type" (constant typeString string)
+        |> andThen (Elm.always decoder_)
+
+
+{-| Ensure a JSON object has a specific field present (any value).
+Used for implicit type inference — e.g. a schema with "properties" is an object.
+-}
+withField : Str -> Decoder a -> Decoder a
+withField fieldName decoder_ =
+    field fieldName value
+        |> andThen (Elm.always decoder_)
+
+
+{-| Decode into a specific expected value or fail.
+-}
+constant : Str -> Decoder Str -> Decoder Str
+constant expectedValue decoder_ =
+    decoder_
+        |> andThen
+            (fn actualValue =
+                if actualValue == expectedValue then
+                    succeed actualValue
+
+                else
+                    fail "Constant value mismatch"
+            )
+
+
+maybeOptional : Str -> Decoder a -> Decoder (Maybe a -> b) -> Decoder b
+maybeOptional key decoder_ pipeline =
+    optional key (nullable decoder_) Nothing pipeline
+
+
+stringFormat : Str -> Schema.StringFormat
+stringFormat format =
+    case format of
+        "date-time" ->
+            Schema.DateTime
+
+        "email" ->
+            Schema.Email
+
+        "hostname" ->
+            Schema.Hostname
+
+        "ipv4" ->
+            Schema.Ipv4
+
+        "ipv6" ->
+            Schema.Ipv6
+
+        "uri" ->
+            Schema.Uri
+
+        _ ->
+            Schema.Custom format
+
+
+dict : Decoder a -> Decoder (Dict Str a)
+dict inner =
+    map Dict.fromList (keyValuePairs inner)
