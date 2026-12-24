@@ -60,3 +60,15 @@ run = "./build.sh --punk-vscode"
 [tasks."test:punk"]
 description = "Compare the punk port with the Elm renderer on random input"
 run = "./build.sh --renderer && ./build.sh --punk-renderer && node punk/compare.cjs"
+
+[tasks."build:punk-schema-cli"]
+description = "Build the standalone JSON Schema CLI from the punk port (needs punk)"
+run = "./build.sh --punk-schema-cli"
+
+[tasks."build:punk-schema-vscode"]
+description = "Package the JSON Schema VS Code extension with the punk port (needs punk)"
+run = "./build.sh --punk-schema-vscode"
+
+[tasks."test:punk-schema"]
+description = "Compare the punk JSON Schema port with the Elm renderer on random input"
+run = "./build.sh --schema-renderer && ./build.sh --punk-schema-renderer && node punk/compare-schema.cjs"

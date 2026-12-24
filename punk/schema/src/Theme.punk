@@ -1,6 +1,8 @@
 module Theme exposing (Theme, preset, decode, styles)
 
+import Elm
 import Json.Decode as D
+import Json.Value
 
 
 type alias Theme =
@@ -125,7 +127,13 @@ styles theme =
 
 decode : Str -> Result Theme Str
 decode source =
-    D.parse decoder source
+    case Json.Value.parse source of
+        Err message ->
+            Err (Elm.errorToString (D.BadJson message))
+
+        Ok raw ->
+            D.decodeValue decoder (Elm.jsonValue raw)
+                |> Result.mapError Elm.errorToString
 
 
 decoder : D.Decoder Theme

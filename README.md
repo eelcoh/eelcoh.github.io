@@ -47,7 +47,7 @@ Open [localhost:8000](http://localhost:8000/) after starting the server. Set `SE
 - `mise run build:cli-js` creates `dist/seqdiagram.cjs`.
 - `mise run build:vscode` packages the extension as a versioned VSIX in `dist/`.
 
-The sequence diagram CLI and extension can also be built from the [punk port](punk/README.md) with `mise run build:punk-cli` and `mise run build:punk-vscode`, which need punk instead of Elm.
+Both CLIs and extensions can also be built from the [punk port](punk/README.md) (`mise run build:punk-cli`, `build:punk-vscode`, `build:punk-schema-cli` and `build:punk-schema-vscode`), which needs punk instead of Elm.
 
 Run `mise run build:schema` for all JSON Schema targets, or see the [individual build commands](schema/README.md).
 
