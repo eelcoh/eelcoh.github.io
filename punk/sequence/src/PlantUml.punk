@@ -1,0 +1,88 @@
+module PlantUml exposing (render)
+
+import Flow exposing (Sequence(..), Step(..))
+
+
+{-| PlantUML source for a sequence, as the Elm generator writes it
+(plantuml-generator, SequenceDiagram.Renderer.toPlantUml): the same lines,
+blank lines and indentation, so both give byte-for-byte the same text. -}
+render : Bool -> Bool -> Sequence -> Str
+render showReturns monochrome (Sequence name steps) =
+    theme =
+        if monochrome then
+            [skinparam]
+
+        else
+            []
+
+    body =
+        session name (List.concatMap (writeStep showReturns name) steps)
+
+    String.concat (["@startuml\n\n"] ++ theme ++ body ++ ["@enduml\n"])
+
+
+session : Str -> List Str -> List Str
+session participant lines =
+    ["activate ${participant}\n"]
+        ++ List.map (fn line = "    ${line}") lines
+        ++ ["deactivate ${participant}\n\n"]
+
+
+writeStep : Bool -> Str -> Step -> List Str
+writeStep showReturns from (Step to async caption steps) =
+    returns =
+        if showReturns && not async then
+            ["${to} --> ${from}\n"]
+
+        else
+            []
+
+    stepLine =
+        "${from} -> ${to}:${captionText caption}\n\n"
+
+    [stepLine]
+        ++ session
+            to
+            (List.concatMap (writeStep showReturns to) steps ++ returns)
+
+
+captionText : Maybe Str -> Str
+captionText caption =
+    case caption of
+        Just c ->
+            " ${c}"
+
+        Nothing ->
+            ""
+
+
+{-| The generator's skinparam block. Each of its lines ends in a newline,
+and the block ends with the line of four spaces before its closing quotes
+and an empty line. -}
+skinparam : Str
+skinparam =
+    [ "skinparam shadowing false"
+    , ""
+    , "skinparam sequence {"
+    , ""
+    , "    ArrowColor #515151"
+    , "    ActorBorderColor #515151"
+    , "    LifeLineBorderColor #515151"
+    , "    LifeLineBackgroundColor #ddd"
+    , "    "
+    , "    ParticipantBorderColor #515151"
+    , "    ParticipantBackgroundColor white"
+    , "    ParticipantFontName Arial"
+    , "    ParticipantFontSize 17"
+    , "    ParticipantFontColor #515151"
+    , "    "
+    , "    ActorBackgroundColor white"
+    , "    ActorFontColor DeepSkyBlue"
+    , "    ActorFontSize 17"
+    , "    ActorFontName Aapex"
+    , "}"
+    , "    "
+    , ""
+    ]
+        |> List.map (fn line = "${line}\n")
+        |> String.concat

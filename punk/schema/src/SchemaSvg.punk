@@ -1,0 +1,231 @@
+module SchemaSvg exposing (Svg, Attribute, attr, card, circle, foldGroup, g, hasClass, hidden, line, on, path, rect, root, serialize, style, svg, text, textNode, title)
+
+import Elm
+
+
+{-| An SVG tree as a value, serialized to text (the site's SchemaSvg without
+the browser half). Events are dropped: the CLI and the extension draw a
+static picture. -}
+type Svg
+    = Element Str (List Attribute) (List Svg)
+    | Card FoldAnchor Svg
+    | Text Str
+
+
+type alias FoldAnchor =
+    { right : F64, centerY : F64, foreground : Str }
+
+
+type Attribute
+    = Attr Str Str
+    | Event
+
+
+attr : Str -> Str -> Attribute
+attr name value =
+    Attr name value
+
+
+on : Str -> a -> Attribute
+on _ _ =
+    Event
+
+
+svg : List Attribute -> List Svg -> Svg
+svg attrs children =
+    Element "svg" attrs children
+
+
+g : List Attribute -> List Svg -> Svg
+g attrs children =
+    Element "g" attrs children
+
+
+rect : List Attribute -> List Svg -> Svg
+rect attrs children =
+    Element "rect" attrs children
+
+
+circle : List Attribute -> List Svg -> Svg
+circle attrs children =
+    Element "circle" attrs children
+
+
+line : List Attribute -> List Svg -> Svg
+line attrs children =
+    Element "line" attrs children
+
+
+path : List Attribute -> List Svg -> Svg
+path attrs children =
+    Element "path" attrs children
+
+
+textNode : List Attribute -> List Svg -> Svg
+textNode attrs children =
+    Element "text" attrs children
+
+
+text : Str -> Svg
+text value =
+    Text value
+
+
+card : FoldAnchor -> List Attribute -> Svg
+card anchor attrs =
+    Card anchor (rect ([attr "class" "schema-card"] ++ attrs) [])
+
+
+title : Str -> Svg
+title value =
+    Element "title" [] [Text value]
+
+
+hidden : Svg -> Svg
+hidden node =
+    g [attr "display" "none"] [node]
+
+
+foldGroup : Str -> Bool -> Svg -> Svg
+foldGroup key collapsed node =
+    if hasFold key node then
+        node
+
+    else
+        name =
+            if collapsed then "Expand schema node" else "Collapse schema node"
+
+        g
+            [ attr "class" "schema-fold"
+            , attr "data-fold" key
+            , attr "role" "button"
+            , attr "tabindex" "0"
+            , attr "aria-label" (name ++ " " ++ key)
+            , attr "aria-expanded" (if collapsed then "false" else "true")
+            ]
+            ([node] ++ List.map (foldMarker collapsed) (List.take 1 (cardAnchors node)))
+
+
+cardAnchors : Svg -> List FoldAnchor
+cardAnchors node =
+    case node of
+        Card anchor _ ->
+            [anchor]
+
+        Element _ _ children ->
+            List.joinMap cardAnchors children
+
+        Text _ ->
+            []
+
+
+foldMarker : Bool -> FoldAnchor -> Svg
+foldMarker collapsed anchor =
+    path
+        [ attr "class" "schema-fold-marker"
+        , attr
+            "transform"
+            ("translate(" ++ Elm.fromFloat (anchor.right - 9) ++ " " ++ Elm.fromFloat anchor.centerY ++ ")" ++ (if collapsed then "" else " rotate(90)"))
+        , attr "d" "M -1.5 -2.75 L 1.5 0 L -1.5 2.75"
+        , attr "fill" "none"
+        , attr "stroke" anchor.foreground
+        , attr "stroke-width" "1.4"
+        , attr "stroke-linecap" "round"
+        , attr "stroke-linejoin" "round"
+        , attr "pointer-events" "none"
+        , attr "aria-hidden" "true"
+        ]
+        []
+
+
+hasFold : Str -> Svg -> Bool
+hasFold value node =
+    hasAttribute "data-fold" value node
+
+
+hasClass : Str -> Svg -> Bool
+hasClass value node =
+    hasAttribute "class" value node
+
+
+hasAttribute : Str -> Str -> Svg -> Bool
+hasAttribute name value node =
+    case node of
+        Element _ attrs children ->
+            List.any
+                (fn attribute =
+                    case attribute of
+                        Attr attributeName attributeValue ->
+                            name == attributeName && value == attributeValue
+
+                        Event ->
+                            False
+                )
+                attrs
+            || List.any (hasAttribute name value) children
+
+        _ ->
+            False
+
+
+root : List Attribute -> List Svg -> Svg -> Svg
+root attrs extra node =
+    case node of
+        Element tag original children ->
+            Element tag (original ++ attrs) (extra ++ children)
+
+        _ ->
+            node
+
+
+serialize : Bool -> Svg -> Str
+serialize interactive node =
+    case node of
+        Element tag attrs children ->
+            "<"
+                ++ tag
+                ++ String.concat (List.filterMap (xmlAttr interactive) attrs)
+                ++ ">"
+                ++ String.concat (List.map (serialize interactive) children)
+                ++ "</"
+                ++ tag
+                ++ ">"
+
+        Card _ shape ->
+            serialize interactive shape
+
+        Text value ->
+            escape value
+
+
+xmlAttr : Bool -> Attribute -> Result Str {}
+xmlAttr interactive attribute =
+    case attribute of
+        Attr name value ->
+            if not interactive && (List.member name ["data-fold", "data-can-collapse", "tabindex", "aria-expanded"] || (name == "role" && value == "button")) then
+                Err {}
+
+            else
+                Ok (" " ++ name ++ "=\"" ++ escape value ++ "\"")
+
+        Event ->
+            Err {}
+
+
+-- Drops control characters other than newline, tab and carriage return, as
+-- the Elm version does, then escapes for XML.
+escape : Str -> Str
+escape value =
+    value
+        |> String.toList
+        |> List.filter (fn c = String.compare c " " /= LT || c == "\n" || c == "\t" || c == "\r")
+        |> String.concat
+        |> String.replace "&" "&amp;"
+        |> String.replace "<" "&lt;"
+        |> String.replace ">" "&gt;"
+        |> String.replace "\"" "&quot;"
+
+
+style : Str -> Svg
+style css =
+    Element "style" [] [Text css]

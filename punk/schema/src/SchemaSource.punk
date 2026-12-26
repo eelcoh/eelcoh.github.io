@@ -1,0 +1,167 @@
+module SchemaSource exposing (prepare)
+
+import Elm
+import Json.Decode as Decode
+import Json.Encode as Encode
+import Json.Value exposing (Value)
+
+
+{-| Prepare the visualization without changing the source in the editor.
+-}
+prepare : Value -> ( Value, Dict Str Value )
+prepare value =
+    if Decode.decodeValue (Decode.oneOf [ Decode.field "openapi" Decode.string, Decode.field "swagger" Decode.string ]) value |> isOk then
+        ( value, Dict.empty )
+
+    else
+        ( normalize True value, anchors True value )
+
+
+normalize : Bool -> Value -> Value
+normalize root value =
+    case Decode.decodeValue (Decode.keyValuePairs Decode.value) value of
+        Err _ ->
+            value
+
+        Ok original ->
+            fields =
+                List.map (fn ( key, child ) = ( key, normalizeChild key child )) original
+
+            definitionProperties =
+                original
+                    |> List.filter (fn (key, _) = List.member key [ "$defs", "definitions" ])
+                    |> List.concatMap (fn (_, v) = objectFields v)
+                    |> Dict.fromList
+                    |> Elm.dictToList
+                    |> List.map (Elm.mapSecond (normalize False))
+
+            displayFields =
+                if root && not (List.any (fn (key, _) = List.member key [ "type", "properties", "$ref", "allOf", "anyOf", "oneOf" ]) fields) && not (List.isEmpty definitionProperties) then
+                    [( "properties", object definitionProperties )] ++ fields
+
+                else
+                    fields
+
+            constraints =
+                List.filter (fn (key, _) = List.member key [ "const", "dependentRequired", "additionalItems" ]) fields
+
+            description =
+                fields
+                    |> List.filter (fn (key, _) = key == "description")
+                    |> Elm.filterMap (fn (_, v) = Result.toMaybe (Decode.decodeValue Decode.string v))
+
+            annotated =
+                if List.isEmpty constraints then
+                    displayFields
+
+                else
+                    [( "description", Encode.string (String.join "\n" (description ++ List.map (fn ( key, entry ) = key ++ ": " ++ Encode.encode 0 entry) constraints)) )]
+                        ++ List.filter (fn (key, _) = key /= "description") displayFields
+
+            case partition (fn (key, _) = key == "$ref") annotated of
+                ( [ reference ], rest ) ->
+                    if List.any (fn (key, _) = List.member key [ "type", "properties", "allOf", "anyOf", "oneOf" ]) rest then
+                        object [ ( "allOf", Encode.list object [ [ reference ], rest ] ) ]
+
+                    else
+                        object annotated
+
+                _ ->
+                    object annotated
+
+
+normalizeChild : Str -> Value -> Value
+normalizeChild key value =
+    case schemaChildren key value of
+        Just (Named fields) ->
+            object (List.map (Elm.mapSecond (normalize False)) fields)
+
+        Just (Indexed children) ->
+            Encode.list (normalize False) children
+
+        Just (Single child) ->
+            normalize False child
+
+        Nothing ->
+            value
+
+
+anchors : Bool -> Value -> Dict Str Value
+anchors root value =
+    if not root && (Decode.decodeValue (Decode.field "$id" Decode.string) value |> isOk) then
+        Dict.empty
+
+    else
+        nested =
+            objectFields value
+                |> Elm.filterMap (fn ( key, child ) = schemaChildren key child)
+                |> List.concatMap childrenList
+                |> List.map (anchors False)
+                |> List.foldl Elm.dictUnion Dict.empty
+
+        case Decode.decodeValue (Decode.field "$anchor" Decode.string) value of
+            Ok name ->
+                Dict.insert ("#" ++ name) (normalize False value) nested
+
+            Err _ ->
+                nested
+
+
+type Children
+    = Named (List ( Str, Value ))
+    | Indexed (List Value)
+    | Single Value
+
+
+schemaChildren : Str -> Value -> Maybe Children
+schemaChildren key value =
+    if List.member key [ "$defs", "definitions", "properties", "patternProperties", "dependentSchemas" ] then
+        Decode.decodeValue (Decode.keyValuePairs Decode.value) value |> Result.toMaybe |> Maybe.map Named
+
+    else if List.member key [ "allOf", "anyOf", "oneOf", "prefixItems" ] then
+        Decode.decodeValue (Decode.list Decode.value) value |> Result.toMaybe |> Maybe.map Indexed
+
+    else if List.member key [ "items", "if", "then", "else", "not", "contains", "additionalProperties" ] then
+        Just (Single value)
+
+    else
+        Nothing
+
+
+childrenList : Children -> List Value
+childrenList children =
+    case children of
+        Named fields ->
+            List.map Tuple.second fields
+
+        Indexed values ->
+            values
+
+        Single value ->
+            [ value ]
+
+
+objectFields : Value -> List ( Str, Value )
+objectFields value =
+    Decode.decodeValue (Decode.keyValuePairs Decode.value) value |> Result.withDefault []
+
+
+-- Elm's Encode.object makes a JavaScript object: keys in JavaScript's order.
+object : List (Str, Value) -> Value
+object fields =
+    Elm.jsObjectValue fields
+
+
+partition : (a -> Bool) -> List a -> (List a, List a)
+partition keep items =
+    (List.filter keep items, List.filter (fn x = not (keep x)) items)
+
+
+isOk : Result a x -> Bool
+isOk result =
+    case result of
+        Ok _ ->
+            True
+
+        Err _ ->
+            False

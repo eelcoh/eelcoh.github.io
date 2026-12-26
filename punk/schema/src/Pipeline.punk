@@ -1,0 +1,42 @@
+module Pipeline exposing (required, optional, custom)
+
+import Elm
+import Json.Decode as D
+import Json.Value exposing (Value)
+
+
+{-| NoRedInk/elm-json-decode-pipeline 1.0.0, as the Elm version uses it. -}
+custom : D.Decoder a -> D.Decoder (a -> b) -> D.Decoder b
+custom decoder pipeline =
+    D.andMap decoder pipeline
+
+
+required : Str -> D.Decoder a -> D.Decoder (a -> b) -> D.Decoder b
+required key decoder pipeline =
+    custom (D.field key decoder) pipeline
+
+
+{-| A missing field gives the fallback, and so does null where the decoder
+can't read null; a field that is there but doesn't decode fails. -}
+optional : Str -> D.Decoder a -> a -> D.Decoder (a -> b) -> D.Decoder b
+optional key decoder fallback pipeline =
+    custom (optionalDecoder (D.field key D.value) decoder fallback) pipeline
+
+
+optionalDecoder : D.Decoder Value -> D.Decoder a -> a -> D.Decoder a
+optionalDecoder pathDecoder decoder fallback =
+    D.value
+        |> D.andThen
+            (fn input =
+                case D.decodeValue pathDecoder input of
+                    Ok raw ->
+                        case D.decodeValue (D.oneOf [decoder, D.null fallback]) raw of
+                            Ok final ->
+                                D.succeed final
+
+                            Err error ->
+                                D.fail (Elm.errorToString error)
+
+                    Err _ ->
+                        D.succeed fallback
+            )

@@ -1,0 +1,5 @@
+# The sequence diagram renderer as a punk text module: JSON request in,
+# {"ok": ..., "text": ...} out. `punk build` writes build/seqdiagram.wasm.
+[app]
+name = "seqdiagram"
+platform = "text"

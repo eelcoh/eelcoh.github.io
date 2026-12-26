@@ -1,0 +1,86 @@
+module Main exposing (run)
+
+import Json.Decode as D
+import Json.Encode as E
+import Elm
+import SchemaDiagram
+import Theme
+
+
+{-| The request the CLI and the VS Code extension send, as JSON; the same
+fields as the Elm worker's flags (schema/src/SchemaCli.elm). The answer is
+`{"ok": true, "text": svg}` or `{"ok": false, "text": message}`. -}
+type alias Request =
+    { source : Str
+    , theme : Str
+    , themeJson : Maybe Str
+    , mode : Str
+    , fixed : Bool
+    , paths : List Str
+    , interactive : Bool
+    }
+
+
+run : Str -> Str
+run text =
+    case D.parse request text |> Result.andThen render of
+        Ok svg ->
+            answer True svg
+
+        Err message ->
+            answer False message
+
+
+answer : Bool -> Str -> Str
+answer ok text =
+    E.encode 0 (E.object [("ok", E.bool ok), ("text", E.string text)])
+
+
+request : D.Decoder Request
+request =
+    D.map7
+        (fn source theme themeJson mode fixed paths interactive =
+            { source, theme, themeJson, mode, fixed, paths, interactive }
+        )
+        (D.field "source" D.string)
+        (D.field "theme" D.string)
+        (D.field "themeJson" (D.nullable D.string))
+        (D.field "mode" D.string)
+        (D.field "fixed" D.bool)
+        (D.field "paths" (D.list D.string))
+        (D.field "interactive" D.bool)
+
+
+render : Request -> Result Str Str
+render r =
+    theme =
+        try resolveTheme r
+
+    document =
+        try SchemaDiagram.parse r.source
+
+    paths =
+        Set.fromList r.paths
+
+    -- In "initial" mode the paths toggle the document's own folding.
+    folded =
+        if r.mode == "initial" then
+            Elm.setFoldl
+                (fn path acc = if Set.contains path acc then Set.remove path acc else Set.insert path acc)
+                document.initial
+                paths
+
+        else
+            paths
+
+    Ok (SchemaDiagram.svg r.interactive theme { overview = r.mode == "overview", fixed = r.fixed, paths = folded } document ++ "\n")
+
+
+resolveTheme : Request -> Result Theme.Theme Str
+resolveTheme r =
+    case r.themeJson of
+        Just source ->
+            Theme.decode source
+
+        Nothing ->
+            Result.fromMaybe "Unknown theme: ${r.theme}" (Theme.preset r.theme)
