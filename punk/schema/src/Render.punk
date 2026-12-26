@@ -8,7 +8,7 @@ import SchemaSvg as Svg
 import SchemaMarks
 
 -- `(fn it = it)` stands in for `identity`, which crashes Roc's compile-time
--- evaluation when passed as a value (eelcoh/punk#434).
+-- evaluation when passed as a value (eelcoh/punk#439).
 
 
 
