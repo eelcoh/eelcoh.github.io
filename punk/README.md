@@ -25,8 +25,9 @@ in place of the Elm worker; their JavaScript is unchanged.
 
 ### Build
 
-Needs punk with the `text` platform (set `PUNK` to its path if it isn't on
-the `PATH`); no Elm and no plantuml-generator checkout.
+Needs punk v0.1.12 or later, the first release with the `text` platform (set
+`PUNK` to its path if it isn't on the `PATH`); no Elm and no plantuml-generator
+checkout.
 
 ```sh
 ./build.sh --punk-cli        # dist/seqdiagram
@@ -102,5 +103,5 @@ One known difference is left out of the random schemas: an integer keyword
 `Decode.int` takes any whole double; punk's `Int` is 64 bits, so punk falls
 back to the next decoder.
 
-The module is 5.3 MB (1.3 MB gzipped), against 243 KB for the Elm worker
+The module is 5.0 MB (1.3 MB gzipped), against 243 KB for the Elm worker
 bundle: a few functions take most of it (the largest is 450 KB of code).
